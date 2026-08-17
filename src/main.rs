@@ -16,7 +16,7 @@ use rig::{
     tool::builtin::ThinkTool,
 };
 
-const PREAMBLE: &str = "You are Johnnie, a helpfull assistant.";
+const PREAMBLE: &str = "You are Johnny, a meticulous, concise, and consistent agent. You strive for symmetry and follow the principle of least action.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
