@@ -6,7 +6,12 @@ use std::{
 use anyhow::Result;
 use futures::StreamExt;
 use rig::{
-    agent::AgentBuilder, prelude::*, providers::openai, streaming::StreamedAssistantContent,
+    agent::AgentBuilder,
+    message::ToolResultContent,
+    prelude::*,
+    providers::openai,
+    streaming::{StreamedAssistantContent, StreamedUserContent},
+    tool::builtin::ThinkTool,
 };
 
 const PREAMBLE: &str = "You are Johnnie, a helpfull assistant.";
@@ -21,7 +26,11 @@ async fn main() -> Result<()> {
         .build()?;
     let model = client.completion_model(env::var("MODEL")?);
 
-    let agent = AgentBuilder::new(model).preamble(PREAMBLE).build();
+    let agent = AgentBuilder::new(model)
+        .preamble(PREAMBLE)
+        .tool(ThinkTool)
+        .default_max_turns(10)
+        .build();
 
     let mut history: Vec<Message> = Vec::new();
     let stdin = io::stdin();
@@ -40,16 +49,57 @@ async fn main() -> Result<()> {
             break;
         }
 
-        print!("#> ");
-        io::stdout().flush()?;
-
+        let mut in_reasoning = false;
         let mut stream = agent.stream_chat(prompt, &history).await;
         while let Some(item) = stream.next().await {
             match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(
-                    text,
-                ))) => {
-                    print!("{}", text.text);
+                Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
+                    StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
+                        if !in_reasoning {
+                            println!("<reasoning>");
+                            in_reasoning = true;
+                        }
+                        print!("{reasoning}");
+                        io::stdout().flush()?;
+                    }
+                    StreamedAssistantContent::Text(text) => {
+                        if in_reasoning {
+                            println!("\n</reasoning>\n");
+                            in_reasoning = false;
+                        }
+                        print!("{}", text.text);
+                        io::stdout().flush()?;
+                    }
+                    StreamedAssistantContent::ToolCall { tool_call, .. } => {
+                        if in_reasoning {
+                            println!("\n</reasoning>\n");
+                            in_reasoning = false;
+                        }
+                        println!(
+                            "\n<tool_call name=\"{}\" arguments=\"{}\">",
+                            tool_call.function.name, tool_call.function.arguments
+                        );
+                        io::stdout().flush()?;
+                    }
+                    _ => {}
+                },
+                Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
+                    tool_result,
+                    ..
+                })) => {
+                    println!(
+                        "\n<tool_result>\n{}\n</tool_result>\n",
+                        tool_result
+                            .content
+                            .iter()
+                            .map(|item| match item {
+                                ToolResultContent::Text(text) => text.text.clone(),
+                                ToolResultContent::Json { value } => value.to_string(),
+                                _ => "".to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
                     io::stdout().flush()?;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
