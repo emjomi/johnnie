@@ -5,6 +5,8 @@ use std::{
 
 use anyhow::Result;
 use futures::StreamExt;
+
+mod tools;
 use rig::{
     agent::AgentBuilder,
     message::ToolResultContent,
@@ -29,6 +31,7 @@ async fn main() -> Result<()> {
     let agent = AgentBuilder::new(model)
         .preamble(PREAMBLE)
         .tool(ThinkTool)
+        .tool(tools::WebFetch)
         .default_max_turns(10)
         .build();
 

@@ -3025,7 +3025,11 @@ dependencies = [
  "anyhow",
  "dotenv",
  "futures",
+ "reqwest 0.13.4",
  "rig",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
