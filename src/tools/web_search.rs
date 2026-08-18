@@ -52,14 +52,13 @@ impl PortableTool for WebSearch {
             .map(|(i, result)| {
                 let link = result.select_single(".result__a");
                 format!(
-                    "{}. [{}]({}): {}",
+                    "{}. [{}]({}): {}\n",
                     i + 1,
                     link.text(),
                     link.attr("href").unwrap_or_default(),
                     result.select_single(".result__snippet").text(),
                 )
             })
-            .collect::<Vec<String>>()
-            .join("\n"))
+            .collect::<String>())
     }
 }

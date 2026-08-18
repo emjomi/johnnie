@@ -1,3 +1,4 @@
+pub mod read_path;
 pub mod web_fetch;
 pub mod web_search;
 
