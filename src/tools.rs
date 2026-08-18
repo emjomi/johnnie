@@ -27,12 +27,25 @@ impl PortableTool for WebFetch {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        reqwest::Client::new()
+        let response = reqwest::Client::new()
             .get(&args.url)
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
-            .await?
-            .text()
-            .await
+            .await?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let body = response.text().await?;
+
+        if content_type.to_ascii_lowercase().contains("html") {
+            Ok(htmd::HtmlToMarkdown::default()
+                .convert(&body)
+                .unwrap_or(body.to_string()))
+        } else {
+            Ok(body.to_string())
+        }
     }
 }
