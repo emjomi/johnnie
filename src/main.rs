@@ -1,3 +1,5 @@
+mod tools;
+
 use std::{
     env,
     io::{self, Write},
@@ -6,14 +8,12 @@ use std::{
 use anyhow::Result;
 use futures::StreamExt;
 
-mod tools;
 use rig::{
     agent::AgentBuilder,
     message::ToolResultContent,
     prelude::*,
     providers::openai,
     streaming::{StreamedAssistantContent, StreamedUserContent},
-    tool::builtin::ThinkTool,
 };
 
 const PREAMBLE: &str = "You are Johnny, a meticulous, concise, and consistent agent. You strive for symmetry and follow the principle of least action.";
@@ -30,8 +30,8 @@ async fn main() -> Result<()> {
 
     let agent = AgentBuilder::new(model)
         .preamble(PREAMBLE)
-        .tool(ThinkTool)
-        .tool(tools::WebFetch)
+        .tool(tools::web_fetch::WebFetch)
+        .tool(tools::web_search::WebSearch)
         .default_max_turns(10)
         .build();
 
