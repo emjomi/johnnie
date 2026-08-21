@@ -90,7 +90,8 @@ async fn main() -> Result<()> {
 
     let agent = AgentBuilder::new(model)
         .preamble(PREAMBLE)
-        .tool(tools::read_path::ReadPath)
+        .tool(tools::list_directory::ListDirectory)
+        .tool(tools::read_file::ReadFile)
         .tool(tools::web_fetch::WebFetch)
         .tool(tools::web_search::WebSearch)
         .default_max_turns(10)
