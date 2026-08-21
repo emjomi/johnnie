@@ -33,20 +33,19 @@ impl PortableTool for WebFetch {
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
             .await?;
-        let content_type = response
+        let is_html = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
+            .is_some_and(|content_type| content_type.to_ascii_lowercase().contains("html"));
         let body = response.text().await?;
 
-        if content_type.to_ascii_lowercase().contains("html") {
+        if is_html {
             Ok(Document::from(body)
                 .md(Some(&["script", "style", "nav", "header", "footer"]))
                 .to_string())
         } else {
-            Ok(body.to_string())
+            Ok(body)
         }
     }
 }

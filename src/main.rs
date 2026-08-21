@@ -1,15 +1,14 @@
+mod channels;
 mod tools;
 
-use std::{
-    env,
-    io::{self, Write},
-};
+use std::env;
 
 use anyhow::Result;
+use channels::{Channel, Outgoing, cli::Cli, telegram::Telegram};
 use futures::StreamExt;
-
 use rig::{
-    agent::AgentBuilder,
+    agent::{Agent, AgentBuilder},
+    completion::{CompletionModel, GetTokenUsage},
     message::ToolResultContent,
     prelude::*,
     providers::openai,
@@ -17,6 +16,67 @@ use rig::{
 };
 
 const PREAMBLE: &str = "You are Johnny, a meticulous, concise, and consistent agent. You strive for symmetry and follow the principle of least action.";
+
+async fn run_session<M>(agent: Agent<M>, mut channel: impl Channel) -> Result<()>
+where
+    M: CompletionModel + 'static,
+    M::StreamingResponse: GetTokenUsage,
+{
+    let mut history: Vec<Message> = Vec::new();
+
+    loop {
+        let Some(text) = channel.recv().await? else {
+            break;
+        };
+
+        let mut stream = agent.stream_chat(&text, &history).await;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
+                    StreamedAssistantContent::Text(text) => {
+                        channel.send(Outgoing::Text(text.text)).await?;
+                    }
+                    StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
+                        channel.send(Outgoing::Reasoning(reasoning)).await?;
+                    }
+                    StreamedAssistantContent::ToolCall { tool_call, .. } => {
+                        channel
+                            .send(Outgoing::ToolCall {
+                                name: tool_call.function.name,
+                                args: tool_call.function.arguments.to_string(),
+                            })
+                            .await?;
+                    }
+                    _ => {}
+                },
+                Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
+                    tool_result,
+                    ..
+                })) => {
+                    let output = tool_result
+                        .content
+                        .iter()
+                        .map(|item| match item {
+                            ToolResultContent::Text(text) => text.text.clone(),
+                            ToolResultContent::Json { value } => value.to_string(),
+                            _ => String::new(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    channel.send(Outgoing::ToolResult { output }).await?;
+                }
+                Ok(MultiTurnStreamItem::FinalResponse(response)) => {
+                    history.extend(response.messages.unwrap_or_default());
+                }
+                Err(err) => eprintln!("\nerror: {err}"),
+                _ => {}
+            }
+        }
+        channel.flush().await?;
+    }
+
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,85 +96,18 @@ async fn main() -> Result<()> {
         .default_max_turns(10)
         .build();
 
-    let mut history: Vec<Message> = Vec::new();
-    let stdin = io::stdin();
-    let mut line = String::new();
+    let telegram = tokio::spawn(run_session(agent.clone(), Telegram::new()?));
+    let cli = tokio::spawn(run_session(agent, Cli::new()));
 
-    loop {
-        print!("> ");
-        io::stdout().flush()?;
-
-        line.clear();
-        if stdin.read_line(&mut line)? == 0 {
-            break; // EOF
+    let bot = telegram.await?;
+    if cli.is_finished() {
+        match cli.await {
+            Ok(Err(err)) => eprintln!("cli: {err}"),
+            Err(err) => eprintln!("cli: {err}"),
+            Ok(Ok(())) => {}
         }
-        let prompt = line.trim();
-        if prompt.is_empty() {
-            break;
-        }
-
-        let mut in_reasoning = false;
-        let mut stream = agent.stream_chat(prompt, &history).await;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
-                    StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                        if !in_reasoning {
-                            println!("<reasoning>");
-                            in_reasoning = true;
-                        }
-                        print!("{reasoning}");
-                        io::stdout().flush()?;
-                    }
-                    StreamedAssistantContent::Text(text) => {
-                        if in_reasoning {
-                            println!("\n</reasoning>\n");
-                            in_reasoning = false;
-                        }
-                        print!("{}", text.text);
-                        io::stdout().flush()?;
-                    }
-                    StreamedAssistantContent::ToolCall { tool_call, .. } => {
-                        if in_reasoning {
-                            println!("\n</reasoning>\n");
-                            in_reasoning = false;
-                        }
-                        println!(
-                            "\n<tool_call name=\"{}\" arguments=\"{}\">",
-                            tool_call.function.name, tool_call.function.arguments
-                        );
-                        io::stdout().flush()?;
-                    }
-                    _ => {}
-                },
-                Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
-                    tool_result,
-                    ..
-                })) => {
-                    println!(
-                        "\n<tool_result>\n{}\n</tool_result>\n",
-                        tool_result
-                            .content
-                            .iter()
-                            .map(|item| match item {
-                                ToolResultContent::Text(text) => text.text.clone(),
-                                ToolResultContent::Json { value } => value.to_string(),
-                                _ => "".to_string(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    io::stdout().flush()?;
-                }
-                Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    history.extend(response.messages.unwrap_or_default());
-                }
-                Err(err) => eprintln!("\nerror: {err}"),
-                _ => {}
-            }
-        }
-        println!();
     }
+    bot?;
 
     Ok(())
 }

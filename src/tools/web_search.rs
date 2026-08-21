@@ -1,5 +1,5 @@
 use dom_query::Document;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT};
 use rig::tool::PortableTool;
 
 use super::COMMON_USER_AGENT;
@@ -40,7 +40,6 @@ impl PortableTool for WebSearch {
             )
             .header(ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
             .header(REFERER, "https://html.duckduckgo.com/")
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .header(ORIGIN, "https://html.duckduckgo.com")
             .send()
             .await?;
@@ -52,13 +51,14 @@ impl PortableTool for WebSearch {
             .map(|(i, result)| {
                 let link = result.select_single(".result__a");
                 format!(
-                    "{}. [{}]({}): {}\n",
+                    "{}. [{}]({}): {}",
                     i + 1,
                     link.text(),
                     link.attr("href").unwrap_or_default(),
                     result.select_single(".result__snippet").text(),
                 )
             })
-            .collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }

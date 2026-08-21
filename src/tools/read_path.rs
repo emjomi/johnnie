@@ -38,9 +38,10 @@ impl PortableTool for ReadPath {
                     } else {
                         ""
                     };
-                    Some(format!("{name}{suffix}\n"))
+                    Some(format!("{name}{suffix}"))
                 })
-                .collect::<String>()
+                .collect::<Vec<_>>()
+                .join("\n")
         } else {
             fs::read_to_string(&args.path)?
         })
