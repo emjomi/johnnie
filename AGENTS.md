@@ -1,0 +1,62 @@
+# AGENTS.md
+
+## Project
+
+Johnnie — a personal AI agent in Rust built on the `rig` framework. One agent runs
+concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
+(long polling, rich messages).
+
+## Commands
+
+- `cargo run` — start the agent (requires `.env`)
+- `cargo clippy` — must pass with no warnings
+- No tests or CI.
+
+## Configuration
+
+`.env` in the repo root (gitignored, loaded via `dotenv`):
+
+| Variable | Purpose |
+|---|---|
+| `BASE_URL` | OpenAI-compatible API base URL |
+| `API_KEY` | API key |
+| `MODEL` | Model name |
+| `TELEGRAM_TOKEN` | Bot token |
+| `TELEGRAM_USER_ID` | The only user allowed to talk to the bot |
+
+## Architecture
+
+- `src/main.rs` — builds the rig agent (preamble `PREAMBLE` + tools, max 10 turns)
+  and runs `run_session` for each channel as a separate tokio task. Session history
+  is a per-session `Vec<Message>`.
+- `src/channels.rs` — `Channel` trait (`recv`/`send`/`flush`) and the `Outgoing`
+  event enum: `Text`, `Reasoning`, `ToolCall`, `ToolResult`. `send` is called for
+  every streaming chunk; `flush` finalizes the turn.
+- `src/channels/cli.rs` — terminal channel; ANSI colors, respects `NO_COLOR`.
+- `src/channels/telegram.rs` — Telegram channel: long-polls `getUpdates`, accepts
+  private messages from `TELEGRAM_USER_ID` only. Streams progress as
+  `sendRichMessageDraft` (throttled to 1/s), sends the final message via
+  `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
+  results render as `<details>` blocks. Note: `sendRichMessage*` are non-standard
+  Bot API methods (custom fork).
+- `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools.
+- `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
+  `rig::tool::PortableTool`; the `Args` struct derives `Deserialize` +
+  `schemars::JsonSchema`, and field doc comments become the schema descriptions.
+
+### Tools
+
+- `list_directory` — list a directory (entries suffixed with `/` for dirs)
+- `read_file` — read a file
+- `run_python` — execute Python via `monty` in a closed sandbox (no
+  filesystem/env/network); returns printed output plus the last expression's value
+- `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`
+- `web_search` — DuckDuckGo HTML endpoint, returns numbered results
+
+## Conventions
+
+- Rust 2024, `tokio` async, `anyhow::Result` for errors.
+- Non-fatal channel errors are logged with `eprintln!` and the loop continues;
+  fatal ones propagate with `?`.
+- Commit messages: imperative, concise (e.g. "Add run_python tool",
+  "Implement simple cli chat session").
