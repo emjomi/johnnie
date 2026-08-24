@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
         .preamble(PREAMBLE)
         .tool(tools::list_directory::ListDirectory)
         .tool(tools::read_file::ReadFile)
+        .tool(tools::run_python::RunPython)
         .tool(tools::web_fetch::WebFetch)
         .tool(tools::web_search::WebSearch)
         .default_max_turns(10)
