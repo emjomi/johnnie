@@ -28,7 +28,8 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 
 - `src/main.rs` — builds the rig agent (preamble `PREAMBLE` + tools, max 10 turns)
   and runs `run_session` for each channel as a separate tokio task. Session history
-  is a per-session `Vec<Message>`.
+  is a per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
+  (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`flush`) and the `Outgoing`
   event enum: `Text`, `Reasoning`, `ToolCall`, `ToolResult`. `send` is called for
   every streaming chunk; `flush` finalizes the turn.

@@ -1,7 +1,10 @@
 mod channels;
 mod tools;
 
-use std::env;
+use std::{
+    env,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use channels::{Channel, Outgoing, cli::Cli, telegram::Telegram};
@@ -17,17 +20,23 @@ use rig::{
 
 const PREAMBLE: &str = "You are Johnny, a meticulous, concise, and consistent agent. You strive for symmetry and follow the principle of least action.";
 
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 async fn run_session<M>(agent: Agent<M>, mut channel: impl Channel) -> Result<()>
 where
     M: CompletionModel + 'static,
     M::StreamingResponse: GetTokenUsage,
 {
     let mut history: Vec<Message> = Vec::new();
+    let mut last_turn: Option<Instant> = None;
 
     loop {
         let Some(text) = channel.recv().await? else {
             break;
         };
+        if last_turn.is_some_and(|time| time.elapsed() >= SESSION_IDLE_TIMEOUT) {
+            history.clear();
+        }
 
         let mut stream = agent.stream_chat(&text, &history).await;
         while let Some(item) = stream.next().await {
@@ -73,6 +82,7 @@ where
             }
         }
         channel.flush().await?;
+        last_turn = Some(Instant::now());
     }
 
     Ok(())
