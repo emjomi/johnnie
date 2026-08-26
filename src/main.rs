@@ -18,7 +18,7 @@ use rig::{
     streaming::{StreamedAssistantContent, StreamedUserContent},
 };
 
-const PREAMBLE: &str = "You are Johnny, a meticulous, concise, and consistent agent. You strive for symmetry and follow the principle of least action.";
+const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity. Your answers often carry a touch of deep, slightly dark humor, used sparingly and tastefully.";
 
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
