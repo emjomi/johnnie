@@ -1,5 +1,5 @@
 use dom_query::Document;
-use reqwest::header::USER_AGENT;
+use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use rig::tool::PortableTool;
 
 use super::COMMON_USER_AGENT;
@@ -33,19 +33,26 @@ impl PortableTool for WebFetch {
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
             .await?;
-        let is_html = response
+        let content_type = response
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|content_type| content_type.to_ascii_lowercase().contains("html"));
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
         let body = response.text().await?;
 
-        if is_html {
+        if content_type.starts_with("text/plain") {
+            Ok(body)
+        } else if content_type.starts_with("application/json") {
+            Ok(serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|json| serde_json::to_string_pretty(&json).ok())
+                .map(|pretty| format!("```json\n{}\n```", pretty))
+                .unwrap_or(body))
+        } else {
             Ok(Document::from(body)
                 .md(Some(&["script", "style", "nav", "header", "footer"]))
                 .to_string())
-        } else {
-            Ok(body)
         }
     }
 }
