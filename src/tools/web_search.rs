@@ -22,7 +22,7 @@ impl PortableTool for WebSearch {
     type Error = reqwest::Error;
 
     fn description(&self) -> String {
-        "Search the web and returns a list of results with titles, URLs, and snippets.".to_string()
+        "Search the web via DuckDuckGo and return a list of results with titles, URLs, and snippets.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -43,6 +43,11 @@ impl PortableTool for WebSearch {
             .header(ORIGIN, "https://html.duckduckgo.com")
             .send()
             .await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            return Ok(format!("Request failed: {status}"));
+        }
 
         Ok(Document::from(response.text().await?)
             .select(".links_main")

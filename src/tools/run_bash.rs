@@ -23,7 +23,10 @@ impl PortableTool for RunBash {
     type Error = io::Error;
 
     fn description(&self) -> String {
-        "Execute a bash command in a bubblewrap sandbox.".to_string()
+        "Execute a bash command in a sandbox: read-only filesystem except /tmp \
+         (a fresh tmpfs per command, also $PWD and $HOME); env cleared; no network; \
+         no stdin."
+            .to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -74,28 +77,12 @@ impl PortableTool for RunBash {
             let is_empty = content.is_empty();
             let content = format!("```\n{content}\n```");
 
-            Ok(match output.status.code() {
-                Some(0) => {
-                    if is_empty {
-                        "Command executed successfully.".to_string()
-                    } else {
-                        content
-                    }
-                }
-                Some(code) => {
-                    if is_empty {
-                        format!("Command failed with exit code {code}.")
-                    } else {
-                        format!("Command failed with exit code {code}.\n\n{content}")
-                    }
-                }
-                None => {
-                    if is_empty {
-                        "Command terminated unexpectedly. No output was captured.".to_string()
-                    } else {
-                        format!("Command terminated unexpectedly. Output captured:\n\n{content}")
-                    }
-                }
+            let failure = (!output.status.success()).then(|| output.status.to_string());
+            Ok(match failure {
+                None if is_empty => "Command executed successfully.".to_string(),
+                None => content,
+                Some(failure) if is_empty => format!("Command failed, {failure}."),
+                Some(failure) => format!("Command failed, {failure}.\n\n{content}"),
             })
         })
         .await

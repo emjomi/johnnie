@@ -33,6 +33,12 @@ impl PortableTool for WebFetch {
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
             .await?;
+        let status = response.status();
+
+        if !status.is_success() {
+            return Ok(format!("Request failed: {status}"));
+        }
+
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -41,18 +47,18 @@ impl PortableTool for WebFetch {
             .unwrap_or_default();
         let body = response.text().await?;
 
-        if content_type.starts_with("text/plain") {
-            Ok(body)
+        Ok(if content_type.starts_with("text/plain") {
+            body
         } else if content_type.starts_with("application/json") {
-            Ok(serde_json::from_str::<serde_json::Value>(&body)
+            serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|json| serde_json::to_string_pretty(&json).ok())
                 .map(|pretty| format!("```json\n{}\n```", pretty))
-                .unwrap_or(body))
+                .unwrap_or(body)
         } else {
-            Ok(Document::from(body)
+            Document::from(body)
                 .md(Some(&["script", "style", "nav", "header", "footer"]))
-                .to_string())
-        }
+                .to_string()
+        })
     }
 }

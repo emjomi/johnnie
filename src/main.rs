@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
         .tool(tools::run_bash::RunBash)
         .tool(tools::web_fetch::WebFetch)
         .tool(tools::web_search::WebSearch)
-        .default_max_turns(10)
+        .default_max_turns(100)
         .build();
 
     let telegram = tokio::spawn(run_session(agent.clone(), Telegram::new()?));

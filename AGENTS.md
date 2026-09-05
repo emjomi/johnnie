@@ -26,7 +26,7 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 
 ## Architecture
 
-- `src/main.rs` — builds the rig agent (preamble `PREAMBLE` + tools, max 10 turns)
+- `src/main.rs` — builds the rig agent (preamble `PREAMBLE` + tools, max 100 turns)
   and runs `run_session` for each channel as a separate tokio task. Session history
   is a per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
@@ -50,9 +50,12 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
   read-only, the only writable place is a fresh tmpfs `/tmp` (discarded after
   each command) which is also the cwd, no network, cleared env (only
-  `PATH`/`HOME`/`TMPDIR`); returns captured output plus the exit status on failure
-- `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`
-- `web_search` — DuckDuckGo HTML endpoint, returns numbered results
+  `PATH`/`HOME`/`TMPDIR`); returns captured output plus the exit status or
+  terminating signal on failure
+- `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`;
+  a non-2xx response returns the status instead of the page
+- `web_search` — DuckDuckGo HTML endpoint, returns numbered results;
+  a non-2xx response returns the status
 
 ## Conventions
 
