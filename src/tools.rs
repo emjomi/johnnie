@@ -1,6 +1,4 @@
-pub mod list_directory;
-pub mod read_file;
-pub mod run_python;
+pub mod run_bash;
 pub mod web_fetch;
 pub mod web_search;
 

@@ -8,7 +8,7 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 
 ## Commands
 
-- `cargo run` — start the agent (requires `.env`)
+- `cargo run` — start the agent (requires `.env`; `bwrap` must be installed for `run_bash`)
 - `cargo clippy` — must pass with no warnings
 - No tests or CI.
 
@@ -47,10 +47,10 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 
 ### Tools
 
-- `list_directory` — list a directory (entries suffixed with `/` for dirs)
-- `read_file` — read a file
-- `run_python` — execute Python via `monty` in a closed sandbox (no
-  filesystem/env/network); returns printed output plus the last expression's value
+- `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
+  read-only, the only writable place is a fresh tmpfs `/tmp` (discarded after
+  each command) which is also the cwd, no network, cleared env (only
+  `PATH`/`HOME`/`TMPDIR`); returns captured output plus the exit status on failure
 - `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`
 - `web_search` — DuckDuckGo HTML endpoint, returns numbered results
 
@@ -59,5 +59,5 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 - Rust 2024, `tokio` async, `anyhow::Result` for errors.
 - Non-fatal channel errors are logged with `eprintln!` and the loop continues;
   fatal ones propagate with `?`.
-- Commit messages: imperative, concise (e.g. "Add run_python tool",
+- Commit messages: imperative, concise (e.g. "Add run_bash tool",
   "Implement simple cli chat session").
