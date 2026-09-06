@@ -1,5 +1,5 @@
 use std::{
-    io,
+    env, io,
     process::{Command, Stdio},
 };
 
@@ -24,8 +24,8 @@ impl PortableTool for RunBash {
 
     fn description(&self) -> String {
         "Execute a bash command in a sandbox: read-only filesystem except /tmp \
-         (a fresh tmpfs per command, also $PWD and $HOME); env cleared; no network; \
-         no stdin."
+         (a fresh tmpfs per command, also $PWD); $HOME is the user's home; \
+         env cleared; no network; no stdin."
             .to_string()
     }
 
@@ -35,6 +35,7 @@ impl PortableTool for RunBash {
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         tokio::task::spawn_blocking(move || {
+            let home = env::var("HOME").map_err(|_| io::Error::other("HOME is not set"))?;
             let output = Command::new("bwrap")
                 .args(["--ro-bind", "/", "/"])
                 .args(["--tmpfs", "/tmp"])
@@ -51,7 +52,7 @@ impl PortableTool for RunBash {
                 ])
                 .arg("--clearenv")
                 .args(["--setenv", "PATH", SANDBOX_PATH])
-                .args(["--setenv", "HOME", "/tmp"])
+                .args(["--setenv", "HOME", home.as_str()])
                 .args(["--setenv", "TMPDIR", "/tmp"])
                 .args(["--chdir", "/tmp"])
                 .arg("--")

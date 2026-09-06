@@ -70,9 +70,9 @@ environment.
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
   read-only, the only writable place is a fresh tmpfs `/tmp` (discarded after
-  each command) which is also the cwd, no network, cleared env (only
-  `PATH`/`HOME`/`TMPDIR`); returns captured output plus the exit status or
-  terminating signal on failure
+  each command) which is also the cwd, no network, cleared env (only `PATH`,
+  `TMPDIR=/tmp`, and the daemon's `HOME`); returns captured output plus the
+  exit status or terminating signal on failure
 - `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`;
   a non-2xx response returns the status instead of the page
 - `web_search` — DuckDuckGo HTML endpoint, returns numbered results;
