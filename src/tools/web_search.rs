@@ -8,7 +8,7 @@ const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebSearchArgs {
-    /// The search query string.
+    /// The search query string. DuckDuckGo search operators (e.g. `site:`) are supported.
     query: String,
 }
 
