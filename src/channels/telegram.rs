@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Channel, Outgoing};
+use johnnie::Outgoing;
+
+use super::Channel;
 
 const TELEGRAM_API_URL: &str = "https://api.telegram.org";
 
@@ -286,7 +288,7 @@ impl Channel for Telegram {
         self.draft().await;
         Ok(())
     }
-    async fn flush(&mut self) -> Result<()> {
+    async fn end_turn(&mut self) -> Result<()> {
         let markdown = self.render(false);
         self.parts.clear();
         self.last_draft = None;

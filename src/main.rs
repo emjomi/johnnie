@@ -7,8 +7,9 @@ use std::{
 };
 
 use anyhow::Result;
-use channels::{Channel, Outgoing, cli::Cli, telegram::Telegram};
+use channels::{Channel, socket, telegram::Telegram};
 use futures::StreamExt;
+use johnnie::Outgoing;
 use rig::{
     agent::{Agent, AgentBuilder},
     completion::{CompletionModel, GetTokenUsage},
@@ -81,7 +82,7 @@ where
                 _ => {}
             }
         }
-        channel.flush().await?;
+        channel.end_turn().await?;
         last_turn = Some(Instant::now());
     }
 
@@ -107,17 +108,14 @@ async fn main() -> Result<()> {
         .build();
 
     let telegram = tokio::spawn(run_session(agent.clone(), Telegram::new()?));
-    let cli = tokio::spawn(run_session(agent, Cli::new()));
+    let accept = tokio::spawn(socket::serve(move |channel| {
+        run_session(agent.clone(), channel)
+    }));
 
-    let bot = telegram.await?;
-    if cli.is_finished() {
-        match cli.await {
-            Ok(Err(err)) => eprintln!("cli: {err}"),
-            Err(err) => eprintln!("cli: {err}"),
-            Ok(Ok(())) => {}
-        }
+    tokio::select! {
+        result = telegram => result??,
+        result = accept => result??,
     }
-    bot?;
 
     Ok(())
 }

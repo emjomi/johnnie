@@ -2,13 +2,15 @@
 
 ## Project
 
-Johnnie — a personal AI agent in Rust built on the `rig` framework. One agent runs
-concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
-(long polling, rich messages).
+Johnnie — a personal AI agent in Rust built on the `rig` framework. A daemon serves
+the agent concurrently over two channels: Telegram (long polling, rich messages) and
+per-connection sessions over a Unix socket. The `johnnie-cli` binary is a client
+that talks to the daemon through that socket.
 
 ## Commands
 
-- `cargo run` — start the agent (requires `.env`; `bwrap` must be installed for `run_bash`)
+- `cargo run` — start the daemon (requires `.env`; `bwrap` must be installed for `run_bash`)
+- `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
 - No tests or CI.
 
@@ -24,16 +26,35 @@ concurrently over two channels: an interactive CLI (stdin/stdout) and Telegram
 | `TELEGRAM_TOKEN` | Bot token |
 | `TELEGRAM_USER_ID` | The only user allowed to talk to the bot |
 
+Neither binary takes arguments. The socket path is not configurable:
+`/tmp/johnnie-<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`);
+`johnnie-cli` does not read `.env` — both binaries need only `HOME` from the
+environment.
+
 ## Architecture
 
-- `src/main.rs` — builds the rig agent (preamble `PREAMBLE` + tools, max 100 turns)
-  and runs `run_session` for each channel as a separate tokio task. Session history
-  is a per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
+- `src/lib.rs` — the wire protocol shared by both binaries: the `Outgoing` event
+  enum, and the `TURN_END` sentinel line (`null`, never a valid `Outgoing`) that
+  marks the turn end; newline-delimited JSON over the socket. Also `socket_path()`.
+- `src/main.rs` — the daemon: builds the rig agent (preamble `PREAMBLE` + tools,
+  max 100 turns), runs the Telegram `run_session` and `socket::serve` as
+  separate tokio tasks (one `run_session` per socket connection; a client
+  hanging up just ends its session, quietly). Designed to run under a supervisor (runit):
+  errors and channel logs go to stdout/err for `svlogd`. Session history is a
+  per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
-- `src/channels.rs` — `Channel` trait (`recv`/`send`/`flush`) and the `Outgoing`
-  event enum: `Text`, `Reasoning`, `ToolCall`, `ToolResult`. `send` is called for
-  every streaming chunk; `flush` finalizes the turn.
-- `src/channels/cli.rs` — terminal channel; ANSI colors, respects `NO_COLOR`.
+- `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
+  for every streaming chunk; `end_turn` finalizes the turn.
+- `src/channels/socket.rs` — the socket machinery behind `serve`: a private
+  `bind` (creates and locks a 0700 parent dir when absent, requires tight perms
+  when present, replaces any old socket, mode 0600, refuses a live listener)
+  and an accept loop spawning one session task per connection (quiet on client
+  hangup); the channel: input lines in, `Outgoing` JSON lines out, a `TURN_END`
+  line at the end of each turn.
+- `src/bin/johnnie-cli.rs` — the client: a dedicated task copies stdin lines to
+  the socket while `main` reads and renders server events (ANSI colors,
+  respects `NO_COLOR`); exits 0 on stdin EOF, 1 with "connection closed" when
+  the daemon dies.
 - `src/channels/telegram.rs` — Telegram channel: long-polls `getUpdates`, accepts
   private messages from `TELEGRAM_USER_ID` only. Streams progress as
   `sendRichMessageDraft` (throttled to 1/s), sends the final message via
