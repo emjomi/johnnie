@@ -90,3 +90,11 @@ environment.
   `without_url()` before they can reach the log.
 - Commit messages: imperative, concise (e.g. "Add run_bash tool",
   "Implement simple cli chat session").
+
+## Deployment
+
+- `deploy.sh` — builds in release mode, (re)links the runit service
+  `services/johnnie` into `~/.service`, links `johnnie-cli` from
+  `target/release` into `~/.local/bin`, and restarts the service via `sv`.
+- `services/johnnie/run` — runit run script; appends the daemon's output to
+  `johnnie.log` in the service dir (gitignored, like `supervise/`).
