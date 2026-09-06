@@ -6,6 +6,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
+use tracing::{info, warn};
 
 use johnnie::Outgoing;
 
@@ -67,6 +68,7 @@ impl Telegram {
     pub fn new() -> Result<Self> {
         let bot_url = format!("{TELEGRAM_API_URL}/bot{}", env::var("TELEGRAM_TOKEN")?);
         let user_id = env::var("TELEGRAM_USER_ID")?.parse()?;
+        info!("ready for user {user_id}");
 
         Ok(Self {
             client: reqwest::Client::new(),
@@ -86,15 +88,19 @@ impl Telegram {
         if let Some(draft_id) = draft_id {
             body["draft_id"] = json!(draft_id);
         }
+        // without_url: the bot token is in the request path and reqwest
+        // embeds the URL in its errors
         let res: Response<serde_json::Value> = self
             .client
             .post(format!("{}/{method}", self.bot_url))
             .json(&body)
             .send()
             .await
+            .map_err(|err| err.without_url())
             .context(format!("{method} request"))?
             .json()
             .await
+            .map_err(|err| err.without_url())
             .context(format!("{method} body"))?;
         anyhow::ensure!(res.ok, "{method}: {}", res.description.unwrap_or_default());
         Ok(())
@@ -115,31 +121,37 @@ impl Telegram {
             )
             .await
         {
-            eprintln!("telegram: draft: {err}");
+            warn!("draft failed ({err:#})");
         }
     }
     async fn get_updates(&self, timeout: u64) -> reqwest::Result<Vec<Update>> {
-        let response: Response<Vec<Update>> = self
-            .client
-            .get(format!("{}/getUpdates", self.bot_url))
-            .query(&[
-                ("offset", self.offset.to_string()),
-                ("limit", "100".to_string()),
-                ("timeout", timeout.to_string()),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(response.result.unwrap_or_default())
+        // the bot token is in the request path: strip the URL so reqwest
+        // errors can never carry it into logs
+        async {
+            let response: Response<Vec<Update>> = self
+                .client
+                .get(format!("{}/getUpdates", self.bot_url))
+                .query(&[
+                    ("offset", self.offset.to_string()),
+                    ("limit", "100".to_string()),
+                    ("timeout", timeout.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(response.result.unwrap_or_default())
+        }
+        .await
+        .map_err(|err: reqwest::Error| err.without_url())
     }
     async fn drain_updates(&mut self) {
         loop {
             let updates = match self.get_updates(0).await {
                 Ok(updates) => updates,
                 Err(err) => {
-                    eprintln!("get_updates: {err}");
+                    warn!("get_updates failed ({err})");
                     return;
                 }
             };
@@ -176,7 +188,7 @@ impl Telegram {
         });
         match matched {
             Some(out) => *out = Some(output),
-            None => eprintln!("telegram: tool result without a matching tool call"),
+            None => warn!("tool result without a matching tool call"),
         }
     }
     fn render(&self, draft: bool) -> String {
@@ -247,7 +259,7 @@ impl Channel for Telegram {
                 Ok(updates) => updates,
                 Err(err) if is_fatal(&err) => return Err(err.into()),
                 Err(err) => {
-                    eprintln!("get_updates: {err}");
+                    warn!("get_updates failed ({err})");
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;
                 }

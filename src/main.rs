@@ -18,6 +18,9 @@ use rig::{
     providers::openai,
     streaming::{StreamedAssistantContent, StreamedUserContent},
 };
+use tracing::{info, warn};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
 
 const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity. Your answers often carry a touch of deep, slightly dark humor, used sparingly and tastefully.";
 
@@ -37,6 +40,7 @@ where
         };
         if last_turn.is_some_and(|time| time.elapsed() >= SESSION_IDLE_TIMEOUT) {
             history.clear();
+            info!("cleared history after idle timeout");
         }
 
         let mut stream = agent.stream_chat(&text, &history).await;
@@ -78,7 +82,7 @@ where
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                     history.extend(response.messages.unwrap_or_default());
                 }
-                Err(err) => eprintln!("\nerror: {err}"),
+                Err(err) => warn!("turn failed ({err})"),
                 _ => {}
             }
         }
@@ -93,11 +97,21 @@ where
 async fn main() -> Result<()> {
     dotenv::dotenv()?;
 
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339()),
+        )
+        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
     let client = openai::CompletionsClient::builder()
         .base_url(env::var("BASE_URL")?)
         .api_key(env::var("API_KEY")?)
         .build()?;
-    let model = client.completion_model(env::var("MODEL")?);
+    let model_name = env::var("MODEL")?;
+    let model = client.completion_model(model_name.clone());
+    info!("starting with model {model_name}");
 
     let agent = AgentBuilder::new(model)
         .preamble(PREAMBLE)

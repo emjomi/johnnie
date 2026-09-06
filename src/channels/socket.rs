@@ -3,6 +3,7 @@ use std::{future::Future, fs, io, os::unix::fs::PermissionsExt, time::Duration};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tracing::{info, warn};
 
 use johnnie::{Outgoing, TURN_END, socket_path};
 
@@ -25,12 +26,12 @@ where
                     if let Err(err) = session.await
                         && !is_disconnect(&err)
                     {
-                        eprintln!("socket: {err}");
+                        warn!("session failed ({err:#})");
                     }
                 });
             }
             Err(err) => {
-                eprintln!("socket: accept: {err}");
+                warn!("accept failed ({err})");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -79,6 +80,7 @@ fn bind() -> Result<UnixListener> {
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod {}", path.display()))?;
+    info!("listening on {}", path.display());
     Ok(listener)
 }
 

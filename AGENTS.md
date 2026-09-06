@@ -25,6 +25,7 @@ that talks to the daemon through that socket.
 | `MODEL` | Model name |
 | `TELEGRAM_TOKEN` | Bot token |
 | `TELEGRAM_USER_ID` | The only user allowed to talk to the bot |
+| `RUST_LOG` | Optional log-level filter for the daemon (default `info`) |
 
 Neither binary takes arguments. The socket path is not configurable:
 `/tmp/johnnie-<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`);
@@ -40,7 +41,7 @@ environment.
   max 100 turns), runs the Telegram `run_session` and `socket::serve` as
   separate tokio tasks (one `run_session` per socket connection; a client
   hanging up just ends its session, quietly). Designed to run under a supervisor (runit):
-  errors and channel logs go to stdout/err for `svlogd`. Session history is a
+  logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`. Session history is a
   per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
@@ -81,7 +82,11 @@ environment.
 ## Conventions
 
 - Rust 2024, `tokio` async, `anyhow::Result` for errors.
-- Non-fatal channel errors are logged with `eprintln!` and the loop continues;
-  fatal ones propagate with `?`.
+- Non-fatal channel errors are logged with `tracing::warn!` and the loop continues;
+  fatal ones propagate with `?`. The daemon initializes the subscriber in `main`
+  (stderr, no ANSI, default level `info`, overridable via `RUST_LOG`); `johnnie-cli`
+  prints its user-facing errors with `eprintln!` (no logging there).
+- Telegram request URLs carry the bot token, so reqwest errors from them go through
+  `without_url()` before they can reach the log.
 - Commit messages: imperative, concise (e.g. "Add run_bash tool",
   "Implement simple cli chat session").
