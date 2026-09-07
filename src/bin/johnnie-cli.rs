@@ -5,8 +5,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use johnnie::{Outgoing, TURN_END, socket_path};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 
 const REASONING: &str = "\x1b[2m";
 const TOOL_CALL: &str = "\x1b[2;33m";
@@ -102,7 +104,11 @@ async fn main() -> Result<()> {
             // empty lines are skipped by the daemon's recv loop
             let text = line.trim();
             // a failed write only ever means the daemon is gone
-            if writer.write_all(format!("{text}\n").as_bytes()).await.is_err() {
+            if writer
+                .write_all(format!("{text}\n").as_bytes())
+                .await
+                .is_err()
+            {
                 eprintln!("johnnie-cli: connection closed");
                 std::process::exit(1);
             }

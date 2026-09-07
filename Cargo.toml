@@ -16,3 +16,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-
 dom_query = "0.28.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry", "local-time"] }
+uuid = { version = "1", features = ["v4"] }

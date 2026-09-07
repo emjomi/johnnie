@@ -1,8 +1,10 @@
 use std::{
     env, io,
+    path::PathBuf,
     process::{Command, Stdio},
 };
 
+use johnnie::{ensure_dir, root_path};
 use rig::tool::PortableTool;
 
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -13,7 +15,16 @@ pub struct RunBashArgs {
     command: String,
 }
 
-pub struct RunBash;
+/// Runs bash in a sandbox whose writable `/tmp` is the session's private dir.
+pub struct RunBash {
+    tmp_dir: PathBuf,
+}
+
+impl RunBash {
+    pub fn new(tmp_dir: PathBuf) -> Self {
+        Self { tmp_dir }
+    }
+}
 
 impl PortableTool for RunBash {
     const NAME: &'static str = "run_bash";
@@ -24,7 +35,7 @@ impl PortableTool for RunBash {
 
     fn description(&self) -> String {
         "Execute a bash command in a sandbox: read-only filesystem except /tmp \
-         (a fresh tmpfs per command, also $PWD); $HOME is the user's home; \
+         (the session's persistent directory, also $PWD); $HOME is the user's home; \
          env cleared; no network; no stdin."
             .to_string()
     }
@@ -34,11 +45,15 @@ impl PortableTool for RunBash {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let tmp_dir = self.tmp_dir.clone();
         tokio::task::spawn_blocking(move || {
             let home = env::var("HOME").map_err(|_| io::Error::other("HOME is not set"))?;
+            // recreate the directories if a /tmp sweep removed them
+            ensure_dir(&root_path()?)?;
+            ensure_dir(&tmp_dir)?;
             let output = Command::new("bwrap")
                 .args(["--ro-bind", "/", "/"])
-                .args(["--tmpfs", "/tmp"])
+                .args(["--bind", &tmp_dir.to_string_lossy(), "/tmp"])
                 .args(["--dev", "/dev"])
                 .args(["--proc", "/proc"])
                 .args([

@@ -36,19 +36,25 @@ environment.
 
 - `src/lib.rs` — the wire protocol shared by both binaries: the `Outgoing` event
   enum, and the `TURN_END` sentinel line (`null`, never a valid `Outgoing`) that
-  marks the turn end; newline-delimited JSON over the socket. Also `socket_path()`.
-- `src/main.rs` — the daemon: builds the rig agent (preamble `PREAMBLE` + tools,
-  max 100 turns), runs the Telegram `run_session` and `socket::serve` as
-  separate tokio tasks (one `run_session` per socket connection; a client
-  hanging up just ends its session, quietly). Designed to run under a supervisor (runit):
-  logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`. Session history is a
-  per-session `Vec<Message>`, auto-cleared after 15 min of inactivity
+  marks the turn end; newline-delimited JSON over the socket. Also `root_path()`,
+  `socket_path()` and `ensure_dir()` (create and lock a private dir, mode 0700 —
+  used for the `/tmp/johnnie-<uid>` root and the session tmp dirs inside it).
+- `src/main.rs` — the daemon: builds the OpenAI client once, then runs the Telegram
+  `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
+  connection; a client hanging up just ends its session, quietly). Designed to run under
+  a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
+- `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
+  rig agent (preamble `PREAMBLE` + tools, max 100 turns), its own `Vec<Message>` history,
+  and its own `run_bash` `/tmp` dir (`/tmp/johnnie-<uid>/<uuid>`, mode 0700,
+  created on the first `run_bash` call, shared by all the session's commands).
+  A tmp dir that outlives its session stays until the system
+  sweeps `/tmp`. History and tmp clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
 - `src/channels/socket.rs` — the socket machinery behind `serve`: a private
-  `bind` (creates and locks a 0700 parent dir when absent, requires tight perms
-  when present, replaces any old socket, mode 0600, refuses a live listener)
+  `bind` (locks the root via `johnnie::ensure_dir`, replaces any old socket,
+  mode 0600, refuses a live listener)
   and an accept loop spawning one session task per connection (quiet on client
   hangup); the channel: input lines in, `Outgoing` JSON lines out, a `TURN_END`
   line at the end of each turn.
@@ -64,16 +70,17 @@ environment.
   Bot API methods (custom fork).
 - `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
-  `rig::tool::PortableTool`; the `Args` struct derives `Deserialize` +
+  `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp
+  dir); the `Args` struct derives `Deserialize` +
   `schemars::JsonSchema`, and field doc comments become the schema descriptions.
 
 ### Tools
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
-  read-only, the only writable place is a fresh tmpfs `/tmp` (discarded after
-  each command) which is also the cwd, no network, cleared env (only `PATH`,
-  `TMPDIR=/tmp`, and the daemon's `HOME`); returns captured output plus the
-  exit status or terminating signal on failure
+  read-only, the only writable place is the session's `/tmp` (persists across
+  the whole session, see `src/session.rs`) which is also the cwd, no network,
+  cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
+  captured output plus the exit status or terminating signal on failure
 - `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`;
   a non-2xx response returns the status instead of the page
 - `web_search` — DuckDuckGo HTML endpoint, returns numbered results;

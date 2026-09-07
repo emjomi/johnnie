@@ -1,11 +1,13 @@
-use std::{future::Future, fs, io, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs, future::Future, io, os::unix::fs::PermissionsExt, time::Duration};
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
 use tracing::{info, warn};
 
-use johnnie::{Outgoing, TURN_END, socket_path};
+use johnnie::{Outgoing, TURN_END, ensure_dir, root_path, socket_path};
 
 use super::Channel;
 
@@ -17,7 +19,7 @@ where
     F: Fn(Socket) -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
-    let listener = bind()?;
+    let listener = bind().await?;
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -38,44 +40,19 @@ where
     }
 }
 
-/// Binds the daemon's socket at [`socket_path`]: a private dir, mode 0600,
-/// and never at the expense of a live listener.
-fn bind() -> Result<UnixListener> {
+/// Binds [`socket_path`] with mode 0600, after [`ensure_dir`] secures its root
+/// directory; refuses to displace a live listener.
+async fn bind() -> Result<UnixListener> {
+    ensure_dir(&root_path()?)?;
     let path = socket_path()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if parent.exists() {
-            // not ours to re-permission: require it to already deny group/world
-            // writes (only the write bit lets an attacker swap the socket;
-            // an unwritable dir fails the bind with EACCES; root bypasses this)
-            let mode = parent
-                .metadata()
-                .with_context(|| format!("stat {}", parent.display()))?
-                .permissions()
-                .mode();
-            if mode & 0o022 != 0 {
-                anyhow::bail!(
-                    "socket dir {} is group/world-writable; deny group and world writes",
-                    parent.display()
-                );
-            }
-        } else {
-            // chmod before bind closes the bind-to-chmod window (bind creates
-            // 0777 & ~umask); an attacker-pre-created dir EPERMs here
-            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("lock down {}", parent.display()))?;
-        }
-    }
-    // the dir is provably ours, so a live listener can only be another instance
-    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+    // the directory is private, so a live listener can only be another instance
+    if UnixStream::connect(&path).await.is_ok() {
         anyhow::bail!("another johnnie is already listening on {}", path.display());
     }
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("remove old socket {}", path.display()));
-        }
+    if let Err(err) = fs::remove_file(&path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("remove old socket {}", path.display()));
     }
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
@@ -84,7 +61,7 @@ fn bind() -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// A client hanging up mid-turn is routine, not a channel failure.
+/// A client disconnecting mid-turn is expected, not a channel failure.
 fn is_disconnect(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<io::Error>().is_some_and(|err| {
