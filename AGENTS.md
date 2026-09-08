@@ -50,6 +50,7 @@ environment.
   A tmp dir that outlives its session stays until the system
   sweeps `/tmp`. History and tmp clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
+  Every tool call is logged at `info` (name + arguments).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
 - `src/channels/socket.rs` — the socket machinery behind `serve`: a private

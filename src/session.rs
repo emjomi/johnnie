@@ -106,6 +106,10 @@ impl<C: Channel> Session<C> {
                         self.channel.send(Outgoing::Reasoning(reasoning)).await?;
                     }
                     StreamedAssistantContent::ToolCall { tool_call, .. } => {
+                        info!(
+                            "tool call {} {}",
+                            tool_call.function.name, tool_call.function.arguments
+                        );
                         self.channel
                             .send(Outgoing::ToolCall {
                                 name: tool_call.function.name,
