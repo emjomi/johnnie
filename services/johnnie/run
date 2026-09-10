@@ -1,2 +1,0 @@
-#!/bin/sh
-exec ../../target/release/johnnie >> ./johnnie.log 2>&1
