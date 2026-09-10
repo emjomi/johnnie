@@ -7,6 +7,8 @@ use std::{
 use johnnie::{ensure_dir, root_path};
 use rig::tool::PortableTool;
 
+use super::TOOL_OUTPUT_LIMIT;
+
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -91,7 +93,16 @@ impl PortableTool for RunBash {
                 .collect::<Vec<_>>()
                 .join("\n");
             let is_empty = content.is_empty();
-            let content = format!("```\n{content}\n```");
+
+            let content = if content.chars().count() > TOOL_OUTPUT_LIMIT {
+                let head: String = content.chars().take(TOOL_OUTPUT_LIMIT).collect();
+                format!(
+                    "Command output too long. Re-run with `head`/`tail` to see the rest. \
+                    The first {TOOL_OUTPUT_LIMIT} characters:\n\n```\n{head}\n```"
+                )
+            } else {
+                format!("```\n{content}\n```")
+            };
 
             let failure = (!output.status.success()).then(|| output.status.to_string());
             Ok(match failure {

@@ -1,5 +1,8 @@
 use dom_query::Document;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::{
+    StatusCode,
+    header::{ACCEPT, ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT},
+};
 use rig::tool::PortableTool;
 
 use super::COMMON_USER_AGENT;
@@ -43,13 +46,18 @@ impl PortableTool for WebSearch {
             .header(ORIGIN, "https://html.duckduckgo.com")
             .send()
             .await?;
-        let status = response.status();
 
+        let status = response.status();
+        if status == StatusCode::ACCEPTED {
+            return Ok(
+                "DuckDuckGo blocked the request as a bot. Try again in a few minutes.".to_string(),
+            );
+        }
         if !status.is_success() {
             return Ok(format!("Request failed: {status}"));
         }
 
-        Ok(Document::from(response.text().await?)
+        let results = Document::from(response.text().await?)
             .select(".links_main")
             .iter()
             .enumerate()
@@ -63,7 +71,12 @@ impl PortableTool for WebSearch {
                     result.select_single(".result__snippet").text(),
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n"))
+            .collect::<Vec<_>>();
+
+        Ok(if results.is_empty() {
+            "No results were found.".to_string()
+        } else {
+            results.join("\n")
+        })
     }
 }

@@ -2,12 +2,14 @@ use dom_query::Document;
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use rig::tool::PortableTool;
 
-use super::COMMON_USER_AGENT;
+use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebFetchArgs {
     /// The webpage URL to fetch content from.
     url: String,
+    /// Character offset to start reading from (default: 0)
+    start_index: Option<usize>,
 }
 
 pub struct WebFetch;
@@ -47,18 +49,35 @@ impl PortableTool for WebFetch {
             .unwrap_or_default();
         let body = response.text().await?;
 
-        Ok(if content_type.starts_with("text/plain") {
+        let content = if content_type.starts_with("text/plain") {
             body
         } else if content_type.starts_with("application/json") {
             serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|json| serde_json::to_string_pretty(&json).ok())
-                .map(|pretty| format!("```json\n{}\n```", pretty))
                 .unwrap_or(body)
         } else {
             Document::from(body)
                 .md(Some(&["script", "style", "nav", "header", "footer"]))
                 .to_string()
+        };
+
+        let total = content.chars().count();
+        let start = args.start_index.unwrap_or(0).min(total);
+
+        Ok(if total - start > TOOL_OUTPUT_LIMIT {
+            let end = start + TOOL_OUTPUT_LIMIT;
+            format!(
+                "Webpage content too long. Pass `start_index={end}` to continue. \
+                Characters {start}-{end} of {total}:\n\n{}",
+                content
+                    .chars()
+                    .skip(start)
+                    .take(TOOL_OUTPUT_LIMIT)
+                    .collect::<String>()
+            )
+        } else {
+            content
         })
     }
 }
