@@ -114,3 +114,30 @@ impl Channel for Socket {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnects_are_recognized_even_when_wrapped() {
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionReset] {
+            let err = anyhow::Error::new(io::Error::new(kind, "gone"));
+            assert!(is_disconnect(&err));
+            assert!(is_disconnect(&err.context("send failed")));
+        }
+    }
+
+    #[test]
+    fn other_errors_are_not_disconnects() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = anyhow::Error::new(io::Error::new(kind, "x")).context("ctx");
+            assert!(!is_disconnect(&err));
+        }
+        assert!(!is_disconnect(&anyhow::anyhow!("boom")));
+    }
+}

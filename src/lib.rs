@@ -61,3 +61,91 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch dir under the system temp; each test owns a distinct name.
+    fn scratch(name: &str) -> PathBuf {
+        let path = env::temp_dir().join(format!("johnnie-test-{name}"));
+        let _ = fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn ensure_dir_creates_a_private_dir() {
+        let dir = scratch("create");
+        ensure_dir(&dir).unwrap();
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_accepts_an_existing_private_dir() {
+        let dir = scratch("existing");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(&dir).unwrap();
+        ensure_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_rejects_shared_write_bits() {
+        for mode in [0o770, 0o702] {
+            let dir = scratch("writable");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(ensure_dir(&dir).is_err(), "mode {mode:o} must be rejected");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn ensure_dir_rejects_a_symlink_and_a_file() {
+        let real = scratch("symlink-real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = env::temp_dir().join("johnnie-test-symlink");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ensure_dir(&link).is_err(), "a symlink must be rejected");
+
+        let file = scratch("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(ensure_dir(&file).is_err(), "a regular file must be rejected");
+
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&real).unwrap();
+        fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn turn_end_never_parses_as_an_event() {
+        assert!(serde_json::from_str::<Outgoing>(TURN_END).is_err());
+    }
+
+    #[test]
+    fn outgoing_events_round_trip_as_single_lines() {
+        let events = [
+            Outgoing::Reasoning("think".into()),
+            Outgoing::Text("hello\nworld".into()),
+            Outgoing::ToolCall {
+                name: "run_bash".into(),
+                args: r#"{"command": "ls"}"#.into(),
+            },
+            Outgoing::ToolResult {
+                output: "line\n".into(),
+            },
+        ];
+        for event in events {
+            let line = serde_json::to_string(&event).unwrap();
+            assert!(!line.contains('\n'), "event must occupy one line: {line}");
+            let back: Outgoing = serde_json::from_str(&line).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), line);
+        }
+    }
+}
