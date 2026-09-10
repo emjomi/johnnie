@@ -12,7 +12,7 @@ that talks to the daemon through that socket.
 - `cargo run` — start the daemon (requires `.env`; `bwrap` must be installed for `run_bash`)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
-- No tests or CI.
+- `cargo test` — in-module unit tests; no CI.
 
 ## Configuration
 
@@ -51,6 +51,8 @@ environment.
   sweeps `/tmp`. History and tmp clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
   Every tool call is logged at `info` (name + arguments).
+  A failed `end_turn` is logged and the loop continues — a channel that cannot
+  deliver a turn must not take the daemon down.
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
 - `src/channels/socket.rs` — the socket machinery behind `serve`: a private
@@ -67,8 +69,13 @@ environment.
   private messages from `TELEGRAM_USER_ID` only. Streams progress as
   `sendRichMessageDraft` (throttled to 1/s), sends the final message via
   `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
-  results render as `<details>` blocks. Note: `sendRichMessage*` are non-standard
-  Bot API methods (custom fork).
+  results render as `<details>` blocks (an in-flight tool call is a bare summary
+  line; the server rejects an empty `<details>`). The draft is a preview capped
+  at 32768 chars (the Bot API rich message limit); a longer turn is delivered
+  losslessly by `end_turn` as several consecutive `sendRichMessage` messages,
+  split at block boundaries (a block that alone exceeds the limit is also split
+  at line breaks).
+  Note: `sendRichMessage*` are non-standard Bot API methods (custom fork).
 - `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
   `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp

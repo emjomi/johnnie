@@ -64,7 +64,10 @@ impl<C: Channel> Session<C> {
             };
             self.reset_if_idle().await;
             self.turn(&text).await?;
-            self.channel.end_turn().await?;
+            // a channel that can't deliver a turn must not take the daemon down
+            if let Err(err) = self.channel.end_turn().await {
+                warn!("end_turn failed ({err:#})");
+            }
             self.last_turn = Some(Instant::now());
         }
         Ok(())
