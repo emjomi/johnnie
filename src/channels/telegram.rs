@@ -271,15 +271,13 @@ impl Telegram {
 /// Escapes everything the server parses in rich markdown: entities, tags and
 /// media syntax.
 fn neutralize(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
+    s.replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace("![", "[")
 }
 
 fn tool_summary(name: &str, args: &str) -> String {
-    format!("{} `{}`", name, args.replace('`', "'"))
+    format!("{} `{}`", name.replace('_', "\\_"), args.replace('`', "'"))
 }
 
 fn details(open: bool, summary: &str, body: &str) -> String {
@@ -546,12 +544,20 @@ mod tests {
         let text = r#"a < b && c ![x](http://d/e.png);"#;
         assert_eq!(
             Part::Text(text.into()).render(false),
-            r#"a &lt; b &amp;&amp; c [x](http://d/e.png);"#
+            r#"a &lt; b && c [x](http://d/e.png);"#
         );
         let args = r#"{"command": "a && b < c && `d` ![e](f) \g"}"#;
         assert_eq!(
             tool_summary("run_bash", args),
-            r#"run_bash `{"command": "a && b < c && 'd' ![e](f) \g"}`"#
+            r#"run\_bash `{"command": "a && b < c && 'd' ![e](f) \g"}`"#
+        );
+    }
+
+    #[test]
+    fn a_bare_tool_line_cannot_open_italics() {
+        assert_eq!(
+            tool_summary("run_bash", r"grep -o '^[A-Z_]*' .env && sort"),
+            r"run\_bash `grep -o '^[A-Z_]*' .env && sort`"
         );
     }
 
@@ -623,7 +629,7 @@ mod tests {
         let draft =
             telegram(vec![Part::Text("intro".into()), tool("{}", &big_body())]).draft_preview();
         assert!(draft.chars().count() <= RICH_LIMIT);
-        assert!(draft.starts_with("intro\n\nrun_bash"));
+        assert!(draft.starts_with("intro\n\nrun\\_bash"));
         assert!(draft.ends_with('…'));
 
         let dense = "&<>".repeat(RICH_LIMIT / 3 + 1);
@@ -649,15 +655,15 @@ mod tests {
             args: "{}".into(),
             output: None,
         };
-        assert_eq!(pending.render(true), "web_fetch `{}`");
+        assert_eq!(pending.render(true), "web\\_fetch `{}`");
         let draft = telegram(vec![Part::Text("intro".into()), pending]).draft_preview();
-        assert_eq!(draft, "intro\n\nweb_fetch `{}`");
+        assert_eq!(draft, "intro\n\nweb\\_fetch `{}`");
 
         let bash = Part::Tool {
             name: "run_bash".into(),
             args: r#"{"command": "a && b"}"#.into(),
             output: None,
         };
-        assert_eq!(bash.render(true), r#"run_bash `{"command": "a && b"}`"#);
+        assert_eq!(bash.render(true), r#"run\_bash `{"command": "a && b"}`"#);
     }
 }
