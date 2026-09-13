@@ -8,7 +8,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use johnnie::{Outgoing, root_path};
 use rig::{
-    agent::AgentBuilder,
+    agent::{Agent, AgentBuilder},
     message::ToolResultContent,
     prelude::*,
     providers::openai,
@@ -22,8 +22,6 @@ use crate::{channels::Channel, tools};
 const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity. Your answers often carry a touch of deep, slightly dark humor, used sparingly and tastefully.";
 
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
-
-type Agent = rig::agent::Agent<openai::CompletionModel>;
 
 /// One conversation over a channel: a dedicated agent, message history, and
 /// a `run_bash` `/tmp` dir (uuid-named under the private root). The dir
