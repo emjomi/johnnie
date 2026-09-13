@@ -201,7 +201,7 @@ impl Telegram {
             let updates = match self.get_updates(0).await {
                 Ok(updates) => updates,
                 Err(err) => {
-                    warn!("get_updates failed ({err})");
+                    warn!("get_updates failed ({err:#})");
                     break;
                 }
             };
@@ -439,7 +439,7 @@ impl Channel for Telegram {
                         return Err(err);
                     }
 
-                    warn!("get_updates failed ({err})");
+                    warn!("get_updates failed ({err:#})");
                     tokio::time::sleep(RETRY_DELAY).await;
                     continue;
                 }

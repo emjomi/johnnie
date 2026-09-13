@@ -33,7 +33,7 @@ where
                 });
             }
             Err(err) => {
-                warn!("accept failed ({err})");
+                warn!("accept failed ({err:#})");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }

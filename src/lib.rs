@@ -20,7 +20,7 @@ pub const TURN_END: &str = "null";
 fn owner_uid() -> io::Result<u32> {
     let home = env::var("HOME").map_err(|_| io::Error::other("HOME is not set"))?;
     Ok(fs::metadata(&home)
-        .map_err(|err| io::Error::other(format!("failed to read owner of {home}: {err}")))?
+        .map_err(|err| io::Error::other(format!("failed to read owner of {home}: {err:#}")))?
         .uid())
 }
 
@@ -43,13 +43,13 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
         && err.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(io::Error::other(format!(
-            "create {}: {err}",
+            "create {}: {err:#}",
             path.display()
         )));
     }
     // stat the link itself: a symlink could otherwise impersonate a locked directory
     let meta = fs::symlink_metadata(path)
-        .map_err(|err| io::Error::other(format!("stat {}: {err}", path.display())))?;
+        .map_err(|err| io::Error::other(format!("stat {}: {err:#}", path.display())))?;
     let uid = owner_uid()?;
     if meta.uid() != uid || !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
         return Err(io::Error::other(format!(

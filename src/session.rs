@@ -1,5 +1,5 @@
 use std::{
-    fs, io,
+    io,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -62,39 +62,41 @@ impl<C: Channel> Session<C> {
             let Some(text) = self.channel.recv().await? else {
                 break;
             };
-            self.reset_if_idle().await;
+
+            if self.is_idle() {
+                self.reset().await;
+            }
+
             self.turn(&text).await?;
+
             // a channel that can't deliver a turn must not take the daemon down
             if let Err(err) = self.channel.end_turn().await {
                 warn!("end_turn failed ({err:#})");
             }
+
             self.last_turn = Some(Instant::now());
         }
         Ok(())
     }
 
-    /// Clears history and the tmp dir together after the idle timeout;
-    /// `run_bash` recreates the dir on demand.
-    async fn reset_if_idle(&mut self) {
-        if self
-            .last_turn
-            .is_none_or(|time| time.elapsed() < SESSION_IDLE_TIMEOUT)
-        {
-            return;
-        }
-        let tmp_dir = self.tmp_dir.clone();
-        let outcome = tokio::task::spawn_blocking(move || fs::remove_dir_all(&tmp_dir))
-            .await
-            .unwrap_or_else(|err| Err(io::Error::other(err)));
-        if let Err(err) = outcome
+    fn is_idle(&self) -> bool {
+        self.last_turn
+            .is_some_and(|time| time.elapsed() >= SESSION_IDLE_TIMEOUT)
+    }
+
+    async fn reset(&mut self) {
+        if let Err(err) = tokio::fs::remove_dir_all(&self.tmp_dir).await
             && err.kind() != io::ErrorKind::NotFound
         {
-            warn!("failed to clear session tmp ({err})");
+            warn!("failed to clear {} ({err:#})", self.tmp_dir.display());
             // a partial reset would desync history from tmp: keep both
             return;
         }
         self.history.clear();
-        info!("cleared history and session tmp after idle timeout");
+        info!(
+            "cleared history and {} after idle timeout",
+            self.tmp_dir.display()
+        );
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {
@@ -141,7 +143,7 @@ impl<C: Channel> Session<C> {
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                     self.history.extend(response.messages.unwrap_or_default());
                 }
-                Err(err) => warn!("turn failed ({err})"),
+                Err(err) => warn!("turn failed ({err:#})"),
                 _ => {}
             }
         }

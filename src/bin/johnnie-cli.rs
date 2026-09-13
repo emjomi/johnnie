@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
                 Ok(0) => std::process::exit(0), // stdin closed
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("johnnie-cli: {err}");
+                    eprintln!("johnnie-cli: {err:#}");
                     std::process::exit(1);
                 }
             }
@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
         match serde_json::from_str::<Outgoing>(&line) {
             Ok(event) => renderer.handle(event)?,
             Err(err) => {
-                eprintln!("johnnie-cli: protocol error: {err}");
+                eprintln!("johnnie-cli: protocol error: {err:#}");
                 std::process::exit(1);
             }
         }
