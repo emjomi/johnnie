@@ -12,7 +12,8 @@ that talks to the daemon through that socket.
 - `cargo run` — start the daemon (requires `.env`; `bwrap` must be installed for `run_bash`)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
-- `cargo test` — in-module unit tests; no CI.
+- `cargo test` — in-module unit tests (`src/compaction.rs` drives rig's
+  `MockCompletionModel`, behind rig's `test-utils` feature); no CI.
 
 ## Configuration
 
@@ -25,7 +26,8 @@ that talks to the daemon through that socket.
 | `MODEL` | Model name |
 | `TELEGRAM_TOKEN` | Bot token |
 | `TELEGRAM_USER_ID` | The only user allowed to talk to the bot |
-| `RUST_LOG` | Optional log-level filter for the daemon (default `info`) |
+| `RUST_LOG` | log-level filter for the daemon (`.env` ships `warn,johnnie=info`) |
+| `CONTEXT_SIZE` | the model's context window; compaction is timed off it |
 
 Neither binary takes arguments. The socket path is not configurable:
 `/tmp/johnnie-<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`);
@@ -39,20 +41,36 @@ environment.
   marks the turn end; newline-delimited JSON over the socket. Also `root_path()`,
   `socket_path()` and `ensure_dir()` (create and lock a private dir, mode 0700 —
   used for the `/tmp/johnnie-<uid>` root and the session tmp dirs inside it).
-- `src/main.rs` — the daemon: builds the OpenAI client once, then runs the Telegram
-  `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
+- `src/main.rs` — the daemon: builds the OpenAI client and reads the required
+  `CONTEXT_SIZE` once (a missing, unparsable, or zero value stops the daemon), then runs
+  the Telegram `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
   connection; a client hanging up just ends its session, quietly). Designed to run under
   a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
-  rig agent (preamble `PREAMBLE` + tools, max 100 turns), its own `Vec<Message>` history,
+  rig agent (preamble `PREAMBLE` + tools, max 1000 turns), its own `Vec<Message>` history,
   and its own `run_bash` `/tmp` dir (`/tmp/johnnie-<uid>/<uuid>`, mode 0700,
   created on the first `run_bash` call, shared by all the session's commands).
   A tmp dir that outlives its session stays until the system
   sweeps `/tmp`. History and tmp clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
+  Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
   Every tool call is logged at `info` (name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
+- `src/compaction.rs` — `Compactor<M>`: an agent hook that, once the last model call
+  of a session reached `COMPACTION_THRESHOLD` of `CONTEXT_SIZE`, asks the same model
+  to summarize what the model has already seen and sends it onwards as a
+  `RequestPatch::history`. A patch reaches only the call it is made for (rig records a
+  turn's messages apart from its request), so the hook re-applies the summary to every
+  later call of the turn, and summarizes again once the compacted context passes the
+  threshold. The summary request repeats the agent's preamble and tool definitions and
+  continues the transcript the provider has just processed, so prompt caching prefills
+  the ask alone; the cut never orphans a tool result from its call. A failed summary is
+  logged and retried by the next call over the threshold. `Compaction` is the session's
+  handle on the summary in force: the history a turn ends with (`Compacted::persisted`
+  keeps what the summary does not cover), or, if the turn never reported a final
+  response, the history the next turn starts from. `Session::new` takes any
+  `CompletionModel` so the hook runs against a mock.
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
 - `src/channels/socket.rs` — the socket machinery behind `serve`: a private
@@ -108,8 +126,8 @@ environment.
 
 ## Deployment
 
-- `deploy.sh` — builds in release mode, (re)links the runit service
-  `services/johnnie` into `~/.service`, links `johnnie-cli` from
-  `target/release` into `~/.local/bin`, and restarts the service via `sv`.
-- `services/johnnie/run` — runit run script; appends the daemon's output to
-  `johnnie.log` in the service dir (gitignored, like `supervise/`).
+- `deploy.sh` — builds in release mode, (re)points `~/.service/johnnie` at the
+  repo root, links `johnnie-cli` from `target/release` into `~/.local/bin`, and
+  restarts the service via `sv`.
+- `run` (repo root) — the runit run script; appends the daemon's output to
+  `johnnie.log` beside it (gitignored, like `supervise/`).

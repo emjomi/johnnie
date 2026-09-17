@@ -116,7 +116,10 @@ mod tests {
 
         let file = scratch("file");
         fs::write(&file, b"x").unwrap();
-        assert!(ensure_dir(&file).is_err(), "a regular file must be rejected");
+        assert!(
+            ensure_dir(&file).is_err(),
+            "a regular file must be rejected"
+        );
 
         fs::remove_file(&link).unwrap();
         fs::remove_dir_all(&real).unwrap();

@@ -1,11 +1,12 @@
 mod channels;
+mod compaction;
 mod session;
 mod tools;
 
 use std::env;
 
-use anyhow::Result;
-use rig::providers::openai;
+use anyhow::{Context, Result, ensure};
+use rig::{client::CompletionClient, providers::openai};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -30,14 +31,33 @@ async fn main() -> Result<()> {
         .base_url(env::var("BASE_URL")?)
         .api_key(env::var("API_KEY")?)
         .build()?;
-    let model = env::var("MODEL")?;
-    info!("starting with model {model}");
+    let model_name = env::var("MODEL")?;
+    let context_size = env::var("CONTEXT_SIZE")?
+        .parse()
+        .context("CONTEXT_SIZE must be a token count")?;
+    // a zero threshold would ask the model to summarize before every call
+    ensure!(context_size > 0, "CONTEXT_SIZE must be positive");
+    info!("starting with model {model_name}, context size {context_size}");
 
-    let telegram =
-        tokio::spawn(Session::new(client.clone(), model.clone(), Telegram::new()?)?.serve());
+    let model = client.completion_model(model_name);
+
+    let telegram = tokio::spawn({
+        let model = model.clone();
+        async move {
+            Session::new(model, Telegram::new()?, context_size)
+                .await?
+                .serve()
+                .await
+        }
+    });
     let accept = tokio::spawn(socket::serve(move |channel| {
-        let (client, model) = (client.clone(), model.clone());
-        async move { Session::new(client, model, channel)?.serve().await }
+        let model = model.clone();
+        async move {
+            Session::new(model, channel, context_size)
+                .await?
+                .serve()
+                .await
+        }
     }));
 
     tokio::select! {

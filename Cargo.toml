@@ -19,6 +19,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "registry", "local-time"] }
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+rig = { version = "0.42.0", features = ["test-utils"] }
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

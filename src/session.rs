@@ -9,19 +9,24 @@ use futures::StreamExt;
 use johnnie::{Outgoing, root_path};
 use rig::{
     agent::{Agent, AgentBuilder},
+    completion::CompletionModel,
     message::ToolResultContent,
     prelude::*,
-    providers::openai,
     streaming::{StreamedAssistantContent, StreamedUserContent},
+    tool::server::ToolServer,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{channels::Channel, tools};
+use crate::{
+    channels::Channel,
+    compaction::{Compaction, Compactor},
+    tools,
+};
 
-const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity. Your answers often carry a touch of deep, slightly dark humor, used sparingly and tastefully.";
-
+const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity.";
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
+const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and
 /// a `run_bash` `/tmp` dir (uuid-named under the private root). The dir
@@ -32,25 +37,45 @@ pub struct Session<C: Channel> {
     tmp_dir: PathBuf,
     history: Vec<Message>,
     last_turn: Option<Instant>,
+    compaction: Compaction,
 }
 
 impl<C: Channel> Session<C> {
     /// Creates the session; `run_bash` creates the tmp dir on first call.
-    pub fn new(client: openai::CompletionsClient, model: String, channel: C) -> Result<Self> {
+    pub async fn new<M>(model: M, channel: C, context_size: u64) -> Result<Self>
+    where
+        M: CompletionModel + Clone + Send + Sync + 'static,
+    {
         let tmp_dir = root_path()?.join(Uuid::new_v4().to_string());
-        let agent = AgentBuilder::new(client.completion_model(model))
-            .preamble(PREAMBLE)
+        // the tool server is assembled by hand so the agent's own registry is
+        // the single source of its tool definitions: the summary request keeps
+        // the agent's prefix to stay a cheap prefill
+        let tool_handle = ToolServer::new()
             .tool(tools::run_bash::RunBash::new(tmp_dir.clone()))
             .tool(tools::web_fetch::WebFetch)
             .tool(tools::web_search::WebSearch)
-            .default_max_turns(100)
+            .run();
+        let compactor = Compactor::new(
+            model.clone(),
+            context_size,
+            PREAMBLE,
+            tool_handle.get_tool_defs(None).await?,
+        );
+        let compaction = compactor.handle();
+        let agent = AgentBuilder::new(model)
+            .preamble(PREAMBLE)
+            .tool_server_handle(tool_handle)
+            .default_max_turns(MAX_TURNS)
+            .add_hook(compactor)
             .build();
+
         Ok(Self {
             agent,
             channel,
             tmp_dir,
             history: Vec::new(),
             last_turn: None,
+            compaction,
         })
     }
 
@@ -91,6 +116,7 @@ impl<C: Channel> Session<C> {
             return;
         }
         self.history.clear();
+        self.compaction.reset();
         info!(
             "cleared history and {} after idle timeout",
             self.tmp_dir.display()
@@ -98,6 +124,12 @@ impl<C: Channel> Session<C> {
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {
+        // a turn that died without its final response left nothing but the summary
+        // it made, if any; it is what keeps the next turn in the window
+        if let Some(history) = self.compaction.stale_history() {
+            self.history = history;
+        }
+
         let mut stream = self.agent.stream_chat(text, &self.history).await;
         while let Some(item) = stream.next().await {
             match item {
@@ -139,7 +171,12 @@ impl<C: Channel> Session<C> {
                     self.channel.send(Outgoing::ToolResult { output }).await?;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    self.history.extend(response.messages.unwrap_or_default());
+                    let run = response.messages.unwrap_or_default();
+                    if let Some(compacted) = self.compaction.take() {
+                        self.history = compacted.persisted(self.history.len(), run);
+                    } else {
+                        self.history.extend(run);
+                    }
                 }
                 Err(err) => warn!("turn failed ({err:#})"),
                 _ => {}
