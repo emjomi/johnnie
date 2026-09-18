@@ -55,6 +55,7 @@ enum Part {
         args: String,
         output: Option<String>,
     },
+    Compacting(String),
 }
 
 impl Part {
@@ -70,6 +71,10 @@ impl Part {
                 .map(str::trim)
                 .filter(|body| !body.is_empty())
                 .map(|body| (tool_summary(name, args), neutralize(body))),
+            Self::Compacting(summary) => {
+                let body = summary.trim();
+                (!body.is_empty()).then(|| ("Compacting".to_string(), neutralize(body)))
+            }
         }
     }
     fn render(&self, open: bool) -> String {
@@ -77,7 +82,7 @@ impl Part {
             Some((summary, body)) => details(open, &summary, &body),
             None => match self {
                 Self::Text(text) => neutralize(text.trim()),
-                Self::Reasoning(_) => String::new(),
+                Self::Reasoning(_) | Self::Compacting(_) => String::new(),
                 Self::Tool { name, args, .. } => tool_summary(name, args),
             },
         }
@@ -327,6 +332,7 @@ fn excerpt(part: &Part, budget: usize) -> Option<String> {
             Some(body) => format!("{}\n{}", tool_summary(name, args), neutralize(body)),
             None => tool_summary(name, args),
         },
+        Part::Compacting(summary) => neutralize(summary.trim()),
     };
     Some(if content.chars().count() <= budget {
         content
@@ -473,7 +479,8 @@ impl Channel for Telegram {
                 args,
                 output: None,
             }),
-            Outgoing::ToolResult { output } => self.record_tool_result(output),
+            Outgoing::ToolResult(output) => self.record_tool_result(output),
+            Outgoing::Compacting(summary) => self.parts.push(Part::Compacting(summary)),
         }
         self.draft().await;
         Ok(())
@@ -591,6 +598,27 @@ mod tests {
         assert!(blocks.len() > 1);
         assert_fits(&blocks);
         assert_eq!(blocks.concat(), line);
+
+        let body = big_body();
+        let blocks = part_blocks(&Part::Compacting(body.clone()));
+        assert!(blocks.len() > 1);
+        assert_fits(&blocks);
+        assert!(
+            blocks
+                .iter()
+                .all(|b| b.contains("<summary>Compacting</summary>"))
+        );
+        assert_eq!(bodies(&blocks), neutralize(body.trim()));
+    }
+
+    #[test]
+    fn compaction_renders_as_a_closed_details_block() {
+        let part = Part::Compacting("  did things \n".into());
+        assert_eq!(
+            part.render(false),
+            "<details><summary>Compacting</summary>\ndid things\n</details>"
+        );
+        assert!(Part::Compacting("  ".into()).render(false).is_empty());
     }
 
     #[test]

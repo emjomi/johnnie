@@ -11,8 +11,9 @@ use tokio::{
 };
 
 const REASONING: &str = "\x1b[2m";
-const TOOL_CALL: &str = "";
+const TOOL_CALL: &str = "\x1b[1m";
 const TOOL_RESULT: &str = "\x1b[2m";
+const COMPACTING: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
 const PROMPT: &str = "\n❯ ";
 
@@ -32,7 +33,6 @@ impl Renderer {
         match event {
             Outgoing::Reasoning(chunk) => {
                 if !self.in_reasoning {
-                    println!();
                     self.in_reasoning = true;
                 }
                 print!("{}{chunk}{}", self.paint(REASONING), self.paint(RESET));
@@ -42,37 +42,30 @@ impl Renderer {
                 print!("{chunk}");
             }
             Outgoing::ToolCall { name, args } => {
-                let closed = self.close_reasoning();
-                let prefix = if closed { "" } else { "\n" };
+                self.close_reasoning();
                 println!(
-                    "{prefix}{}{name} {args}{}\n",
+                    "{}{name} {args}{}\n",
                     self.paint(TOOL_CALL),
                     self.paint(RESET)
                 );
             }
-            Outgoing::ToolResult { output } => {
-                self.close_reasoning();
-                println!("{}{output}{}", self.paint(TOOL_RESULT), self.paint(RESET));
+            Outgoing::ToolResult(output) => {
+                println!("{}{output}{}\n", self.paint(TOOL_RESULT), self.paint(RESET));
+            }
+            Outgoing::Compacting(summary) => {
+                println!("{}{summary}{}\n", self.paint(COMPACTING), self.paint(RESET));
             }
         }
         io::stdout().flush()
     }
     fn end_turn(&mut self) -> io::Result<()> {
-        if self.in_reasoning {
-            self.close_reasoning();
-        } else {
-            println!();
-        }
-        print!("{PROMPT}");
+        print!("\n{PROMPT}");
         io::stdout().flush()
     }
-    fn close_reasoning(&mut self) -> bool {
+    fn close_reasoning(&mut self) {
         if self.in_reasoning {
-            print!("\n\n");
+            println!();
             self.in_reasoning = false;
-            true
-        } else {
-            false
         }
     }
     fn paint<'a>(&self, code: &'a str) -> &'a str {
@@ -101,8 +94,13 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            // empty lines are skipped by the daemon's recv loop
+
             let text = line.trim();
+            if !text.is_empty() {
+                println!();
+                let _ = io::stdout().flush();
+            }
+
             // a failed write only ever means the daemon is gone
             if writer
                 .write_all(format!("{text}\n").as_bytes())

@@ -168,7 +168,7 @@ impl<C: Channel> Session<C> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    self.channel.send(Outgoing::ToolResult { output }).await?;
+                    self.channel.send(Outgoing::ToolResult(output)).await?;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                     let run = response.messages.unwrap_or_default();
@@ -180,6 +180,12 @@ impl<C: Channel> Session<C> {
                 }
                 Err(err) => warn!("turn failed ({err:#})"),
                 _ => {}
+            }
+
+            // a summary the hook made along the way goes to the channel,
+            // rendered where in the turn it happened
+            for summary in self.compaction.take_notices() {
+                self.channel.send(Outgoing::Compacting(summary)).await?;
             }
         }
         Ok(())

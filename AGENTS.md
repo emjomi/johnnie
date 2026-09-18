@@ -69,7 +69,9 @@ environment.
   logged and retried by the next call over the threshold. `Compaction` is the session's
   handle on the summary in force: the history a turn ends with (`Compacted::persisted`
   keeps what the summary does not cover), or, if the turn never reported a final
-  response, the history the next turn starts from. `Session::new` takes any
+  response, the history the next turn starts from; `Compaction::take_notices`
+  also hands each finished summary to the session, which shows it on the channel as
+  `Outgoing::Compacting`. `Session::new` takes any
   `CompletionModel` so the hook runs against a mock.
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
@@ -88,7 +90,8 @@ environment.
   `sendRichMessageDraft` (throttled to 1/s), sends the final message via
   `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
   results render as `<details>` blocks (an in-flight tool call is a bare summary
-  line; the server rejects an empty `<details>`). The draft is a preview capped
+  line; the server rejects an empty `<details>`); a compaction is a closed
+  `<details>` titled `Compacting` with the summary as its body. The draft is a preview capped
   at 32768 chars (the Bot API rich message limit); a longer turn is delivered
   losslessly by `end_turn` as several consecutive `sendRichMessage` messages,
   split at block boundaries (a block that alone exceeds the limit is also split

@@ -84,6 +84,8 @@ struct CompactionState {
     /// `total_tokens` of the most recent model call.
     tokens: u64,
     compacted: Option<Compacted>,
+    /// Summaries the session has not shown on its channel yet.
+    notices: Vec<String>,
 }
 
 /// The one lock the state is reached through; a guard never crosses an `await`,
@@ -106,6 +108,12 @@ impl Compaction {
     /// Takes the summary in force: the session turns it into its history itself.
     pub fn take(&self) -> Option<Compacted> {
         lock(&self.0).compacted.take()
+    }
+
+    /// Takes the summaries made since the last call: what the session shows
+    /// on its channel.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.0).notices)
     }
 
     /// The history a turn that never reported a final response leaves behind: a
@@ -198,7 +206,9 @@ impl<M: CompletionModel + Clone + Send + Sync + 'static> Compactor<M> {
         }
 
         let compacted = Compacted { summary, covered };
-        lock(&self.state).compacted = Some(compacted.clone());
+        let mut state = lock(&self.state);
+        state.compacted = Some(compacted.clone());
+        state.notices.push(compacted.summary.clone());
         info!("compacted {covered} leading messages after {tokens} tokens");
         Some(compacted)
     }
@@ -431,6 +441,7 @@ mod tests {
 
         assert_eq!(harness.summaries.requests().len(), 1);
         assert_tool_results_answered(&harness.calls.requests()[1]);
+        assert_eq!(harness.compaction.take_notices(), ["the summary"]);
     }
 
     #[tokio::test]

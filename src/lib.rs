@@ -11,7 +11,8 @@ pub enum Outgoing {
     Reasoning(String),
     Text(String),
     ToolCall { name: String, args: String },
-    ToolResult { output: String },
+    ToolResult(String),
+    Compacting(String),
 }
 
 pub const TURN_END: &str = "null";
@@ -140,9 +141,8 @@ mod tests {
                 name: "run_bash".into(),
                 args: r#"{"command": "ls"}"#.into(),
             },
-            Outgoing::ToolResult {
-                output: "line\n".into(),
-            },
+            Outgoing::ToolResult("line\n".into()),
+            Outgoing::Compacting("did\nthings".into()),
         ];
         for event in events {
             let line = serde_json::to_string(&event).unwrap();
