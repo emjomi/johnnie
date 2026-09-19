@@ -29,7 +29,9 @@ that talks to the daemon through that socket.
 | `RUST_LOG` | log-level filter for the daemon (`.env` ships `warn,johnnie=info`) |
 | `CONTEXT_SIZE` | the model's context window; compaction is timed off it |
 
-Neither binary takes arguments. The socket path is not configurable:
+The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
+starts the interactive session with that message already sent as its first turn.
+The socket path is not configurable:
 `/tmp/johnnie-<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`);
 `johnnie-cli` does not read `.env` — both binaries need only `HOME` from the
 environment.

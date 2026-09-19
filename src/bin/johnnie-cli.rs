@@ -73,14 +73,75 @@ impl Renderer {
     }
 }
 
+/// Parses the arguments: `-p/--prompt <text>` is the optional first message,
+/// `-h/--help` prints usage and exits, anything else is an error.
+fn parse_args() -> Result<Option<String>> {
+    let mut prompt = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-p" | "--prompt" => {
+                if prompt.is_some() {
+                    anyhow::bail!("duplicate flag {arg}");
+                }
+                let text = args
+                    .next()
+                    .with_context(|| format!("missing value for {arg}"))?;
+                prompt = Some(text);
+            }
+            "-h" | "--help" => {
+                println!("Usage: johnnie-cli [-p|--prompt <text>]");
+                println!("\nSends messages to the running johnnie daemon; exits on Ctrl-D.");
+                std::process::exit(0);
+            }
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+    // the socket protocol is line-based, so the first message must stay one line
+    Ok(prompt
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty()))
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("{err:?}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let prompt = parse_args()?;
+
     let path = socket_path()?;
     let stream = UnixStream::connect(&path)
         .await
         .with_context(|| format!("no johnnie daemon at {}", path.display()))?;
     let (reader, mut writer) = stream.into_split();
 
+    // written before stdin takes the writer, so it is always the session's first message
+    if let Some(text) = &prompt {
+        // a failed write only ever means the daemon is gone
+        if writer
+            .write_all(format!("{text}\n").as_bytes())
+            .await
+            .is_err()
+        {
+            eprintln!("connection closed");
+            std::process::exit(1);
+        }
+    }
+
+    let mut renderer = Renderer::new();
+    print!("{PROMPT}");
+    if let Some(text) = &prompt {
+        // echo the auto-sent message the way a typed one is echoed by the terminal
+        println!("{text}\n");
+    }
+    io::stdout().flush()?;
+
+    // spawned only after the echo is flushed, so its own prints never race it;
     // stdin lives in its own task so input flows while main renders events
     tokio::spawn(async move {
         let mut stdin = BufReader::new(tokio::io::stdin());
@@ -90,7 +151,7 @@ async fn main() -> Result<()> {
                 Ok(0) => std::process::exit(0), // stdin closed
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("johnnie-cli: {err:#}");
+                    eprintln!("{err:#}");
                     std::process::exit(1);
                 }
             }
@@ -101,28 +162,23 @@ async fn main() -> Result<()> {
                 let _ = io::stdout().flush();
             }
 
-            // a failed write only ever means the daemon is gone
             if writer
                 .write_all(format!("{text}\n").as_bytes())
                 .await
                 .is_err()
             {
-                eprintln!("johnnie-cli: connection closed");
+                eprintln!("connection closed");
                 std::process::exit(1);
             }
         }
     });
-
-    let mut renderer = Renderer::new();
-    print!("{PROMPT}");
-    io::stdout().flush()?;
 
     let mut reader = BufReader::new(reader);
     loop {
         let mut line = String::new();
         // any read failure means the daemon is gone, same as EOF
         if let Ok(0) | Err(_) = reader.read_line(&mut line).await {
-            eprintln!("johnnie-cli: connection closed");
+            eprintln!("connection closed");
             std::process::exit(1);
         }
         if line.trim() == TURN_END {
@@ -132,7 +188,7 @@ async fn main() -> Result<()> {
         match serde_json::from_str::<Outgoing>(&line) {
             Ok(event) => renderer.handle(event)?,
             Err(err) => {
-                eprintln!("johnnie-cli: protocol error: {err:#}");
+                eprintln!("protocol error ({err:#})");
                 std::process::exit(1);
             }
         }
