@@ -99,8 +99,9 @@ environment.
   line at the end of each turn.
 - `src/bin/johnnie-cli.rs` — the client: a dedicated task copies stdin lines to
   the socket while `main` reads and renders server events (ANSI colors,
-  respects `NO_COLOR`); exits 0 on stdin EOF, 1 with "connection closed" when
-  the daemon dies.
+  respects `NO_COLOR`); once connected it clears the screen (only on a
+  terminal) before the first prompt; exits 0 on stdin EOF, 1 with "connection
+  closed" when the daemon dies.
 - `src/channels/telegram.rs` — Telegram channel (built from the config's token and
   user id): long-polls `getUpdates`, accepts
   private messages from that user only. Streams progress as

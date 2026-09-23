@@ -15,6 +15,7 @@ const TOOL_CALL: &str = "\x1b[1m";
 const TOOL_RESULT: &str = "\x1b[2m";
 const COMPACTING: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
+const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 const PROMPT: &str = "\n❯ ";
 
 struct Renderer {
@@ -134,6 +135,9 @@ async fn run() -> Result<()> {
     }
 
     let mut renderer = Renderer::new();
+    if io::stdout().is_terminal() {
+        print!("{CLEAR}");
+    }
     print!("{PROMPT}");
     if let Some(text) = &prompt {
         // echo the auto-sent message the way a typed one is echoed by the terminal
