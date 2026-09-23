@@ -1,22 +1,20 @@
 mod channels;
 mod compaction;
+mod config;
 mod session;
 mod tools;
 
-use std::env;
-
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use rig::{client::CompletionClient, providers::openai};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     channels::{socket, telegram::Telegram},
+    config::Config,
     session::Session,
     tools::ToolName,
 };
-
-const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -30,28 +28,29 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let client = openai::CompletionsClient::builder()
-        .base_url(env::var("BASE_URL")?)
-        .api_key(env::var("API_KEY")?)
-        .build()?;
-    let model_name = env::var("MODEL")?;
-    let context_size = env::var("CONTEXT_SIZE")?
-        .parse()
-        .context("CONTEXT_SIZE must be a token count")?;
-    // a zero threshold would ask the model to summarize before every call
-    ensure!(context_size > 0, "CONTEXT_SIZE must be positive");
-    info!("starting with model {model_name}, context size {context_size}");
+    let config = Config::load()?;
+    let context_size = config.provider.model.context_size;
+    info!(
+        "starting with model {}, context size {context_size}",
+        config.provider.model.name
+    );
 
-    let model = client.completion_model(model_name);
+    let client = openai::CompletionsClient::builder()
+        .base_url(config.provider.base_url)
+        .api_key(config.provider.api_key)
+        .build()?;
+    let model = client.completion_model(config.provider.model.name);
 
     let telegram = tokio::spawn({
         let model = model.clone();
+        let preamble = config.preamble.clone();
+        let telegram = config.channels.telegram;
         async move {
             Session::new(
                 model,
                 context_size,
-                Telegram::new()?,
-                PREAMBLE,
+                Telegram::new(&telegram.token, telegram.user_id),
+                &preamble,
                 ToolName::ALL,
                 0,
                 None,
@@ -64,12 +63,13 @@ async fn main() -> Result<()> {
     });
     let accept = tokio::spawn(socket::serve(move |channel| {
         let model = model.clone();
+        let preamble = config.preamble.clone();
         async move {
             Session::new(
                 model,
                 context_size,
                 channel,
-                PREAMBLE,
+                &preamble,
                 ToolName::ALL,
                 0,
                 None,

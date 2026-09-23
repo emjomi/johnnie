@@ -1,7 +1,4 @@
-use std::{
-    env,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -100,23 +97,18 @@ pub struct Telegram {
 }
 
 impl Telegram {
-    pub fn new() -> Result<Self> {
-        let bot_url = format!(
-            "https://api.telegram.org/bot{}",
-            env::var("TELEGRAM_TOKEN")?
-        );
-        let user_id = env::var("TELEGRAM_USER_ID")?.parse()?;
+    pub fn new(token: &str, user_id: u64) -> Self {
         info!("ready for user {user_id}");
 
-        Ok(Self {
+        Self {
             client: reqwest::Client::new(),
-            bot_url,
+            bot_url: format!("https://api.telegram.org/bot{token}"),
             user_id,
             offset: 0,
             draft_id: 1,
             last_draft: None,
             parts: Vec::new(),
-        })
+        }
     }
     async fn send_rich(&self, method: &str, draft_id: Option<u64>, markdown: &str) -> Result<()> {
         let body = match draft_id {

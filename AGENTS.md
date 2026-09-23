@@ -9,7 +9,7 @@ that talks to the daemon through that socket.
 
 ## Commands
 
-- `cargo run` — start the daemon (requires `.env`; `bwrap` must be installed for `run_bash`)
+- `cargo run` — start the daemon (requires `config.json`; `bwrap` must be installed for `run_bash`)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
 - `cargo test` — in-module unit tests (`src/compaction.rs` drives rig's
@@ -17,17 +17,19 @@ that talks to the daemon through that socket.
 
 ## Configuration
 
-`.env` in the repo root (gitignored, loaded via `dotenv`):
+`config.json` in the working directory of the daemon (gitignored; every section
+and field is listed below), read once at startup — a missing, unparsable,
+or zero-`context_size` config stops the daemon:
 
-| Variable | Purpose |
-|---|---|
-| `BASE_URL` | OpenAI-compatible API base URL |
-| `API_KEY` | API key |
-| `MODEL` | Model name |
-| `TELEGRAM_TOKEN` | Bot token |
-| `TELEGRAM_USER_ID` | The only user allowed to talk to the bot |
-| `RUST_LOG` | log-level filter for the daemon (`.env` ships `warn,johnnie=info`) |
-| `CONTEXT_SIZE` | the model's context window; compaction is timed off it |
+| Section | Fields | Purpose |
+|---|---|---|
+| `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint, key, and model; the context size is what compaction is timed off |
+| `channels.telegram` | `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
+| `preamble` | | the agent's system prompt |
+
+`.env` in the repo root (gitignored, loaded via `dotenv`) keeps only environment
+variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`) and
+`HTTPS_PROXY` / `HTTP_PROXY`.
 
 The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
 starts the interactive session with that message already sent as its first turn.
@@ -43,8 +45,9 @@ environment.
   marks the turn end; newline-delimited JSON over the socket. Also `root_path()`,
   `socket_path()` and `ensure_dir()` (create and lock a private dir, mode 0700 —
   used for the `/tmp/johnnie-<uid>` root and the session tmp dirs inside it).
-- `src/main.rs` — the daemon: builds the OpenAI client and reads the required
-  `CONTEXT_SIZE` once (a missing, unparsable, or zero value stops the daemon), then runs
+- `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
+  `config.json` in the working directory (`provider`, `channels.telegram`, `preamble`).
+- `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
   the Telegram `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
   connection; a client hanging up just ends its session, quietly). Designed to run under
   a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
@@ -61,7 +64,7 @@ environment.
   session (a fresh `/tmp/johnnie-<uid>/<uuid>`) or `Some` parent dir for a
   subagent (whose `Oneshot` never goes idle, so the shared dir is never
   cleared under its owner). The daemon's top-level sessions pass
-  `PREAMBLE` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
+  the config's `preamble` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
   Every tool call is logged at `info` (name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
@@ -98,8 +101,9 @@ environment.
   the socket while `main` reads and renders server events (ANSI colors,
   respects `NO_COLOR`); exits 0 on stdin EOF, 1 with "connection closed" when
   the daemon dies.
-- `src/channels/telegram.rs` — Telegram channel: long-polls `getUpdates`, accepts
-  private messages from `TELEGRAM_USER_ID` only. Streams progress as
+- `src/channels/telegram.rs` — Telegram channel (built from the config's token and
+  user id): long-polls `getUpdates`, accepts
+  private messages from that user only. Streams progress as
   `sendRichMessageDraft` (throttled to 1/s), sends the final message via
   `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
   results render as `<details>` blocks (an in-flight tool call is a bare summary
