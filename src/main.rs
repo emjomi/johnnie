@@ -13,7 +13,10 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use crate::{
     channels::{socket, telegram::Telegram},
     session::Session,
+    tools::ToolName,
 };
+
+const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -44,19 +47,37 @@ async fn main() -> Result<()> {
     let telegram = tokio::spawn({
         let model = model.clone();
         async move {
-            Session::new(model, Telegram::new()?, context_size)
-                .await?
-                .serve()
-                .await
+            Session::new(
+                model,
+                context_size,
+                Telegram::new()?,
+                PREAMBLE,
+                ToolName::ALL,
+                0,
+                None,
+            )
+            .await?
+            .serve()
+            .await
+            .map(drop)
         }
     });
     let accept = tokio::spawn(socket::serve(move |channel| {
         let model = model.clone();
         async move {
-            Session::new(model, channel, context_size)
-                .await?
-                .serve()
-                .await
+            Session::new(
+                model,
+                context_size,
+                channel,
+                PREAMBLE,
+                ToolName::ALL,
+                0,
+                None,
+            )
+            .await?
+            .serve()
+            .await
+            .map(drop)
         }
     }));
 

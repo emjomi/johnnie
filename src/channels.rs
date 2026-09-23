@@ -1,6 +1,7 @@
 use anyhow::Result;
 use johnnie::Outgoing;
 
+pub mod oneshot;
 pub mod socket;
 pub mod telegram;
 

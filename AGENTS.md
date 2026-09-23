@@ -49,13 +49,20 @@ environment.
   connection; a client hanging up just ends its session, quietly). Designed to run under
   a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
-  rig agent (preamble `PREAMBLE` + tools, max 1000 turns), its own `Vec<Message>` history,
-  and its own `run_bash` `/tmp` dir (`/tmp/johnnie-<uid>/<uuid>`, mode 0700,
-  created on the first `run_bash` call, shared by all the session's commands).
-  A tmp dir that outlives its session stays until the system
-  sweeps `/tmp`. History and tmp clear together after 15 min of inactivity
+  rig agent (max 1000 turns), its own `Vec<Message>` history,
+  and a `run_bash` `/tmp` dir (mode 0700, created on the first
+  `run_bash` call, shared by all the session's commands and by its subagents).
+  The dir outlives the session, until the system sweeps `/tmp`. History and tmp
+  clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
-  Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
+  `Session::new(model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth, tmp_dir)` builds
+  a session from any channel, preamble and toolset; `depth` is the session's
+  generation (`0` is the daemon's own), `tmp_dir` is `None` for a top-level
+  session (a fresh `/tmp/johnnie-<uid>/<uuid>`) or `Some` parent dir for a
+  subagent (whose `Oneshot` never goes idle, so the shared dir is never
+  cleared under its owner). The daemon's top-level sessions pass
+  `PREAMBLE` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
+  tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
   Every tool call is logged at `info` (name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
@@ -77,6 +84,10 @@ environment.
   `CompletionModel` so the hook runs against a mock.
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
   for every streaming chunk; `end_turn` finalizes the turn.
+- `src/channels/oneshot.rs` — `Oneshot`: a headless one-turn `Channel` (`recv`
+  yields the task once, then `None`), which captures the trailing run of streamed
+  `Text` in its `report` field — tool activity starts a new run, reasoning and
+  compaction do not reset it (`Session::serve` returns the channel).
 - `src/channels/socket.rs` — the socket machinery behind `serve`: a private
   `bind` (locks the root via `johnnie::ensure_dir`, replaces any old socket,
   mode 0600, refuses a live listener)
@@ -99,7 +110,11 @@ environment.
   split at block boundaries (a block that alone exceeds the limit is also split
   at line breaks).
   Note: `sendRichMessage*` are non-standard Bot API methods (custom fork).
-- `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools.
+- `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools, and the tool registry:
+  `ToolName` names every tool the runtime can build from data alone
+  (`ToolName::into_tool(model, context_size, tmp_dir, depth)` erases it through
+  rig's `PortableDynamicTool`). A session's `ToolServer` is assembled dynamically from the
+  names it was given.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
   `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp
   dir); the `Args` struct derives `Deserialize` +
@@ -109,9 +124,20 @@ environment.
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
   read-only, the only writable place is the session's `/tmp` (persists across
-  the whole session, see `src/session.rs`) which is also the cwd, no network,
+  the whole session and is shared with its subagents, see `src/session.rs`)
+  which is also the cwd, no network,
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
   captured output plus the exit status or terminating signal on failure
+- `spawn_agent` — delegates a task to a full subagent session (own agent, history
+  and compaction, sharing the parent's `run_bash` tmp dir) served over `Oneshot`, and returns its final
+  report as the tool result; the caller names the subagent's tools
+  (`tools: [ToolName]` is required, `[]` for a tool-less agent); an empty (or
+  whitespace-only) prompt is refused as a tool error without starting a
+  subagent, and so is any call from a session already `MAX_SUBAGENT_DEPTH` (3)
+  generations deep; the subagent's own events reach the parent
+  channel only as the usual `ToolCall`/`ToolResult` envelope, its session runs in a
+  separate task (aborted if the tool call is dropped mid-turn) so neither a panic
+  nor a vanished caller can harm the daemon
 - `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`;
   a non-2xx response returns the status instead of the page
 - `web_search` — DuckDuckGo HTML endpoint, returns numbered results;

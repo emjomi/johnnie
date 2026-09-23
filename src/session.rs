@@ -21,16 +21,16 @@ use uuid::Uuid;
 use crate::{
     channels::Channel,
     compaction::{Compaction, Compactor},
-    tools,
+    tools::ToolName,
 };
 
-const PREAMBLE: &str = "You are Johnnie, a meticulous, concise, and consistent agent. You value uniformity and simplicity.";
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and
-/// a `run_bash` `/tmp` dir (uuid-named under the private root). The dir
-/// outlives the session, until the system sweeps `/tmp`.
+/// a `run_bash` `/tmp` dir (inherited from the parent or uuid-named under the
+/// private root). The dir outlives the session, until the system sweeps `/tmp`
+/// or this session's idle reset clears it.
 pub struct Session<C: Channel> {
     agent: Agent,
     channel: C,
@@ -41,29 +41,48 @@ pub struct Session<C: Channel> {
 }
 
 impl<C: Channel> Session<C> {
-    /// Creates the session; `run_bash` creates the tmp dir on first call.
-    pub async fn new<M>(model: M, channel: C, context_size: u64) -> Result<Self>
+    /// `depth` is the session's generation (`0` is the daemon's own). `tmp_dir`:
+    /// `None` mints a uuid dir under the private root, `Some` shares the
+    /// parent's dir with a subagent. `run_bash` creates the dir on first call.
+    pub async fn new<M>(
+        model: M,
+        context_size: u64,
+        channel: C,
+        preamble: &str,
+        tools: impl IntoIterator<Item = ToolName>,
+        depth: usize,
+        tmp_dir: Option<PathBuf>,
+    ) -> Result<Self>
     where
         M: CompletionModel + Clone + Send + Sync + 'static,
     {
-        let tmp_dir = root_path()?.join(Uuid::new_v4().to_string());
+        let tmp_dir = match tmp_dir {
+            Some(dir) => dir,
+            None => root_path()?.join(Uuid::new_v4().to_string()),
+        };
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
-        let tool_handle = ToolServer::new()
-            .tool(tools::run_bash::RunBash::new(tmp_dir.clone()))
-            .tool(tools::web_fetch::WebFetch)
-            .tool(tools::web_search::WebSearch)
+        let tool_handle = tools
+            .into_iter()
+            .fold(ToolServer::new(), |server, name| {
+                server.portable_dynamic_tool(name.into_tool(
+                    &model,
+                    context_size,
+                    tmp_dir.clone(),
+                    depth,
+                ))
+            })
             .run();
         let compactor = Compactor::new(
             model.clone(),
             context_size,
-            PREAMBLE,
+            preamble,
             tool_handle.get_tool_defs(None).await?,
         );
         let compaction = compactor.handle();
         let agent = AgentBuilder::new(model)
-            .preamble(PREAMBLE)
+            .preamble(preamble)
             .tool_server_handle(tool_handle)
             .default_max_turns(MAX_TURNS)
             .add_hook(compactor)
@@ -79,11 +98,11 @@ impl<C: Channel> Session<C> {
         })
     }
 
-    /// Serves the channel until the client disconnects.
-    pub async fn serve(mut self) -> Result<()> {
+    /// Serves the channel until the client disconnects, then hands it back.
+    pub async fn serve(mut self) -> Result<C> {
         loop {
             let Some(text) = self.channel.recv().await? else {
-                break;
+                return Ok(self.channel);
             };
 
             if self.is_idle() {
@@ -99,7 +118,6 @@ impl<C: Channel> Session<C> {
 
             self.last_turn = Some(Instant::now());
         }
-        Ok(())
     }
 
     fn is_idle(&self) -> bool {
@@ -108,6 +126,8 @@ impl<C: Channel> Session<C> {
     }
 
     async fn reset(&mut self) {
+        // only an owning session gets here: a subagent shares its parent's dir
+        // and its Oneshot channel never goes idle
         if let Err(err) = tokio::fs::remove_dir_all(&self.tmp_dir).await
             && err.kind() != io::ErrorKind::NotFound
         {
