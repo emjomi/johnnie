@@ -36,25 +36,25 @@ impl ToolName {
         Self::SpawnAgent,
     ];
 
-    /// Builds the tool; only `spawn_agent` cares about `depth`.
     pub fn into_tool<M>(
         self,
+        id: &str,
+        workspace: PathBuf,
         model: &M,
         context_size: u64,
-        tmp_dir: PathBuf,
         depth: usize,
     ) -> PortableDynamicTool
     where
         M: CompletionModel + Clone + Send + Sync + 'static,
     {
         match self {
-            Self::RunBash => into_dynamic(run_bash::RunBash::new(tmp_dir)),
+            Self::RunBash => into_dynamic(run_bash::RunBash::new(workspace)),
             Self::WebFetch => into_dynamic(web_fetch::WebFetch),
             Self::WebSearch => into_dynamic(web_search::WebSearch),
             Self::SpawnAgent => into_dynamic(spawn_agent::SpawnAgent::new(
                 model.clone(),
                 context_size,
-                tmp_dir,
+                id.to_string(),
                 depth,
             )),
         }
@@ -122,7 +122,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_args_are_refused_against_the_tool_name() {
         let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let tool = ToolName::SpawnAgent.into_tool(&model, 10_000, std::env::temp_dir(), 0);
+        let tool = ToolName::SpawnAgent.into_tool("test", std::env::temp_dir(), &model, 10_000, 0);
         let err = tool
             .execute(serde_json::json!({ "tools": [] }))
             .await

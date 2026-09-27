@@ -4,8 +4,6 @@ use rig::{
 };
 use tokio::task::JoinSet;
 
-use std::path::PathBuf;
-
 use crate::{channels::oneshot::Oneshot, session::Session, tools::ToolName};
 
 /// How many generations of subagents a chain may reach; a session at this
@@ -24,21 +22,21 @@ pub struct SpawnAgentArgs {
 }
 
 /// Delegates the task to a fresh subagent session and returns its final
-/// report; the subagent shares this session's `run_bash` tmp dir.
+/// report; the subagent inherits this session's id and so shares its
+/// `run_bash` workspace.
 pub struct SpawnAgent<M> {
     model: M,
     context_size: u64,
-    tmp_dir: PathBuf,
-    /// The generation of the session this tool serves.
+    id: String,
     depth: usize,
 }
 
 impl<M> SpawnAgent<M> {
-    pub fn new(model: M, context_size: u64, tmp_dir: PathBuf, depth: usize) -> Self {
+    pub fn new(model: M, context_size: u64, id: String, depth: usize) -> Self {
         Self {
             model,
             context_size,
-            tmp_dir,
+            id,
             depth,
         }
     }
@@ -80,13 +78,13 @@ where
             ));
         }
         let session = Session::new(
+            Some(self.id.clone()),
             self.model.clone(),
             self.context_size,
             Oneshot::new(args.prompt),
             SUBAGENT_PREAMBLE,
             args.tools,
             self.depth + 1,
-            Some(self.tmp_dir.clone()),
         )
         .await
         .map_err(|err| {
@@ -129,7 +127,7 @@ mod tests {
         SpawnAgent::new(
             MockCompletionModel::from_stream_turns(turns),
             10_000,
-            std::env::temp_dir(),
+            "test".into(),
             0,
         )
     }
@@ -168,7 +166,7 @@ mod tests {
         let agent = SpawnAgent::new(
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
             10_000,
-            std::env::temp_dir(),
+            "test".into(),
             MAX_SUBAGENT_DEPTH,
         );
         let args = SpawnAgentArgs {

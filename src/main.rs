@@ -1,6 +1,7 @@
 mod channels;
 mod compaction;
 mod config;
+mod jobs;
 mod session;
 mod tools;
 
@@ -41,19 +42,25 @@ async fn main() -> Result<()> {
         .build()?;
     let model = client.completion_model(config.provider.model.name);
 
+    let jobs = tokio::spawn(jobs::serve(
+        config.jobs,
+        model.clone(),
+        context_size,
+        config.preamble.clone(),
+    ));
     let telegram = tokio::spawn({
         let model = model.clone();
         let preamble = config.preamble.clone();
         let telegram = config.channels.telegram;
         async move {
             Session::new(
+                None,
                 model,
                 context_size,
                 Telegram::new(&telegram.token, telegram.user_id),
                 &preamble,
                 ToolName::ALL,
                 0,
-                None,
             )
             .await?
             .serve()
@@ -66,13 +73,13 @@ async fn main() -> Result<()> {
         let preamble = config.preamble.clone();
         async move {
             Session::new(
+                None,
                 model,
                 context_size,
                 channel,
                 &preamble,
                 ToolName::ALL,
                 0,
-                None,
             )
             .await?
             .serve()
@@ -82,6 +89,7 @@ async fn main() -> Result<()> {
     }));
 
     tokio::select! {
+        result = jobs => result??,
         result = telegram => result??,
         result = accept => result??,
     }

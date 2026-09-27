@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::Result;
 use futures::StreamExt;
-use johnnie::{Outgoing, root_path};
+use johnnie::{Outgoing, workspace_path};
 use rig::{
     agent::{Agent, AgentBuilder},
     completion::CompletionModel,
@@ -27,39 +27,40 @@ use crate::{
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const MAX_TURNS: usize = 1000;
 
-/// One conversation over a channel: a dedicated agent, message history, and
-/// a `run_bash` `/tmp` dir (inherited from the parent or uuid-named under the
-/// private root). The dir outlives the session, until the system sweeps `/tmp`
+/// One conversation over a channel: a dedicated agent, message history, and a
+/// workspace named by its `id` under the private root (the `run_bash` `/tmp`
+/// dir). The dir outlives the session, until the system sweeps `/tmp`
 /// or this session's idle reset clears it.
 pub struct Session<C: Channel> {
+    id: String,
     agent: Agent,
     channel: C,
-    tmp_dir: PathBuf,
+    workspace: PathBuf,
     history: Vec<Message>,
     last_turn: Option<Instant>,
     compaction: Compaction,
 }
 
 impl<C: Channel> Session<C> {
-    /// `depth` is the session's generation (`0` is the daemon's own). `tmp_dir`:
-    /// `None` mints a uuid dir under the private root, `Some` shares the
-    /// parent's dir with a subagent. `run_bash` creates the dir on first call.
+    /// `id` names the session's workspace under the private root: `None` mints
+    /// a uuid, `Some` shares the named workspace (`spawn_agent` passes the
+    /// parent's id, a job passes its name). `run_bash` creates the dir on
+    /// first call. `depth` is the session's generation (`0` is the daemon's
+    /// own).
     pub async fn new<M>(
+        id: Option<String>,
         model: M,
         context_size: u64,
         channel: C,
         preamble: &str,
         tools: impl IntoIterator<Item = ToolName>,
         depth: usize,
-        tmp_dir: Option<PathBuf>,
     ) -> Result<Self>
     where
         M: CompletionModel + Clone + Send + Sync + 'static,
     {
-        let tmp_dir = match tmp_dir {
-            Some(dir) => dir,
-            None => root_path()?.join(Uuid::new_v4().to_string()),
-        };
+        let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let workspace = workspace_path(&id)?;
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
@@ -67,9 +68,10 @@ impl<C: Channel> Session<C> {
             .into_iter()
             .fold(ToolServer::new(), |server, name| {
                 server.portable_dynamic_tool(name.into_tool(
+                    &id,
+                    workspace.clone(),
                     &model,
                     context_size,
-                    tmp_dir.clone(),
                     depth,
                 ))
             })
@@ -89,9 +91,10 @@ impl<C: Channel> Session<C> {
             .build();
 
         Ok(Self {
+            id,
             agent,
             channel,
-            tmp_dir,
+            workspace,
             history: Vec::new(),
             last_turn: None,
             compaction,
@@ -99,6 +102,7 @@ impl<C: Channel> Session<C> {
     }
 
     /// Serves the channel until the client disconnects, then hands it back.
+    #[tracing::instrument(name = "session", skip_all, fields(id = %self.id))]
     pub async fn serve(mut self) -> Result<C> {
         loop {
             let Some(text) = self.channel.recv().await? else {
@@ -128,10 +132,10 @@ impl<C: Channel> Session<C> {
     async fn reset(&mut self) {
         // only an owning session gets here: a subagent shares its parent's dir
         // and its Oneshot channel never goes idle
-        if let Err(err) = tokio::fs::remove_dir_all(&self.tmp_dir).await
+        if let Err(err) = tokio::fs::remove_dir_all(&self.workspace).await
             && err.kind() != io::ErrorKind::NotFound
         {
-            warn!("failed to clear {} ({err:#})", self.tmp_dir.display());
+            warn!("failed to clear {} ({err:#})", self.workspace.display());
             // a partial reset would desync history from tmp: keep both
             return;
         }
@@ -139,7 +143,7 @@ impl<C: Channel> Session<C> {
         self.compaction.reset();
         info!(
             "cleared history and {} after idle timeout",
-            self.tmp_dir.display()
+            self.workspace.display()
         );
     }
 

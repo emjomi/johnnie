@@ -35,6 +35,11 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(root_path()?.join("johnnie.sock"))
 }
 
+/// The private workspace dir of a session id inside [`root_path`].
+pub fn workspace_path(id: &str) -> io::Result<PathBuf> {
+    Ok(root_path()?.join(id))
+}
+
 /// Ensures `path` is a private directory: 0700, owned by the current uid, no
 /// group/world write bits (only they let another local user replace entries
 /// below; root bypasses them). Created if missing, never re-permissioned.
@@ -125,6 +130,14 @@ mod tests {
         fs::remove_file(&link).unwrap();
         fs::remove_dir_all(&real).unwrap();
         fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn workspace_path_joins_the_root() {
+        assert_eq!(
+            workspace_path("a-id").unwrap(),
+            root_path().unwrap().join("a-id")
+        );
     }
 
     #[test]

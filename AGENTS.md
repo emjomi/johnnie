@@ -4,8 +4,8 @@
 
 Johnnie — a personal AI agent in Rust built on the `rig` framework. A daemon serves
 the agent concurrently over two channels: Telegram (long polling, rich messages) and
-per-connection sessions over a Unix socket. The `johnnie-cli` binary is a client
-that talks to the daemon through that socket.
+per-connection sessions over a Unix socket, and fires cron-scheduled autonomous jobs.
+The `johnnie-cli` binary is a client that talks to the daemon through that socket.
 
 ## Commands
 
@@ -26,6 +26,7 @@ or zero-`context_size` config stops the daemon:
 | `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint, key, and model; the context size is what compaction is timed off |
 | `channels.telegram` | `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
 | `preamble` | | the agent's system prompt |
+| `jobs` | `name`, `cron`, `prompt`, `tools` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the workspace dir), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), the non-empty prompt of each run, and its toolset |
 
 `.env` in the repo root (gitignored, loaded via `dotenv`) keeps only environment
 variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`) and
@@ -43,30 +44,33 @@ environment.
 - `src/lib.rs` — the wire protocol shared by both binaries: the `Outgoing` event
   enum, and the `TURN_END` sentinel line (`null`, never a valid `Outgoing`) that
   marks the turn end; newline-delimited JSON over the socket. Also `root_path()`,
-  `socket_path()` and `ensure_dir()` (create and lock a private dir, mode 0700 —
-  used for the `/tmp/johnnie-<uid>` root and the session tmp dirs inside it).
+  `socket_path()`, `workspace_path(id)` (`root_path()` joined with a session id —
+  the single place workspace paths are built) and `ensure_dir()` (create and lock
+  a private dir, mode 0700 — used for the `/tmp/johnnie-<uid>` root and the
+  session workspaces inside it).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
-  `config.json` in the working directory (`provider`, `channels.telegram`, `preamble`).
+  `config.json` in the working directory (`provider`, `channels.telegram`, `preamble`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
-  the Telegram `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
+  the `jobs` scheduler, the Telegram `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
   connection; a client hanging up just ends its session, quietly). Designed to run under
   a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
-  and a `run_bash` `/tmp` dir (mode 0700, created on the first
-  `run_bash` call, shared by all the session's commands and by its subagents).
+  and a workspace `/tmp/johnnie-<uid>/<id>` (mode 0700, created on the first
+  `run_bash` call, where `run_bash` runs, shared by the session's subagents).
   The dir outlives the session, until the system sweeps `/tmp`. History and tmp
   clear together after 15 min of inactivity
   (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
-  `Session::new(model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth, tmp_dir)` builds
+  `Session::new(id, model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth)` builds
   a session from any channel, preamble and toolset; `depth` is the session's
-  generation (`0` is the daemon's own), `tmp_dir` is `None` for a top-level
-  session (a fresh `/tmp/johnnie-<uid>/<uuid>`) or `Some` parent dir for a
-  subagent (whose `Oneshot` never goes idle, so the shared dir is never
-  cleared under its owner). The daemon's top-level sessions pass
+  generation (`0` is the daemon's own), `id` names the session's workspace:
+  `None` mints a uuid (a top-level session), `Some` shares the named workspace —
+  a subagent inherits its parent's id (whose `Oneshot` never goes idle, so the
+  shared dir is never cleared under its owner), a job passes its name.
+  The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
-  Every tool call is logged at `info` (name + arguments).
+  Every tool call is logged at `info` (session id + name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
 - `src/compaction.rs` — `Compactor<M>`: an agent hook that, once the last model call
@@ -115,10 +119,20 @@ environment.
   split at block boundaries (a block that alone exceeds the limit is also split
   at line breaks).
   Note: `sendRichMessage*` are non-standard Bot API methods (custom fork).
+- `src/jobs.rs` — the scheduler for the config's `jobs`: one sequential loop (the
+  `cron` and time-zone math is `croner`, local time) that always runs the job
+  whose fire time comes first, replaying fire times that came due during earlier
+  runs in order — nothing overlaps or is skipped. Each
+  run is a fresh `Session` over `Oneshot` (depth `0`, the config `preamble`,
+  `id` = the job's name); its report is saved to
+  `/tmp/johnnie-<uid>/<name>/runs/<local ISO8601>.md`, an empty report only logs
+  a `warn!`. An unparsable or never-firing cron expression stops the daemon at
+  startup, a failing run just logs.
 - `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools, and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
-  (`ToolName::into_tool(model, context_size, tmp_dir, depth)` erases it through
-  rig's `PortableDynamicTool`). A session's `ToolServer` is assembled dynamically from the
+  (`ToolName::into_tool(id, workspace, model, context_size, depth)` erases it through
+  rig's `PortableDynamicTool`; `run_bash` gets the session's workspace path,
+  `spawn_agent` inherits the id). A session's `ToolServer` is assembled dynamically from the
   names it was given.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
   `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp
@@ -134,7 +148,7 @@ environment.
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
   captured output plus the exit status or terminating signal on failure
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
-  and compaction, sharing the parent's `run_bash` tmp dir) served over `Oneshot`, and returns its final
+  and compaction, inheriting the parent's id and `run_bash` workspace) served over `Oneshot`, and returns its final
   report as the tool result; the caller names the subagent's tools
   (`tools: [ToolName]` is required, `[]` for a tool-less agent); an empty (or
   whitespace-only) prompt is refused as a tool error without starting a
