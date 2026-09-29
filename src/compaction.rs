@@ -100,11 +100,6 @@ fn lock(state: &Mutex<CompactionState>) -> MutexGuard<'_, CompactionState> {
 pub struct Compaction(Arc<Mutex<CompactionState>>);
 
 impl Compaction {
-    /// Forgets the summary in force together with the history it summarized.
-    pub fn reset(&self) {
-        *lock(&self.0) = CompactionState::default();
-    }
-
     /// Takes the summary in force: the session turns it into its history itself.
     pub fn take(&self) -> Option<Compacted> {
         lock(&self.0).compacted.take()
@@ -154,7 +149,7 @@ impl<M: CompletionModel + Clone + Send + Sync + 'static> Compactor<M> {
         }
     }
 
-    /// The handle the session follows, and resets, the compaction through.
+    /// The handle the session follows the compaction through.
     pub fn handle(&self) -> Compaction {
         Compaction(self.state.clone())
     }

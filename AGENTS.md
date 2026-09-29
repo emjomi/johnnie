@@ -51,22 +51,23 @@ environment.
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
   `config.json` in the working directory (`provider`, `channels.telegram`, `preamble`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
-  the `jobs` scheduler, the Telegram `Session` and `socket::serve` as separate tokio tasks (one `Session` per socket
-  connection; a client hanging up just ends its session, quietly). Designed to run under
+  the `jobs` scheduler, `telegram::serve` and `socket::serve` as separate tokio tasks — both
+  channel modules loop a `Session` factory (one `Session` per socket connection, a client
+  hanging up just ends its session, quietly; `/new` ends the Telegram session and a fresh one
+  is made over the same channel). Designed to run under
   a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
   and a workspace `/tmp/johnnie-<uid>/<id>` (mode 0700, created on the first
   `run_bash` call, where `run_bash` runs, shared by the session's subagents).
-  The dir outlives the session, until the system sweeps `/tmp`. History and tmp
-  clear together after 15 min of inactivity
-  (`SESSION_IDLE_TIMEOUT`, measured from the end of the last turn).
+  The dir outlives the session, until the system sweeps `/tmp` — nothing deletes it.
   `Session::new(id, model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth)` builds
   a session from any channel, preamble and toolset; `depth` is the session's
   generation (`0` is the daemon's own), `id` names the session's workspace:
-  `None` mints a uuid (a top-level session), `Some` shares the named workspace —
-  a subagent inherits its parent's id (whose `Oneshot` never goes idle, so the
-  shared dir is never cleared under its owner), a job passes its name.
+  `None` mints a uuid (a socket session, or a Telegram session — `/new` then
+  starts with a fresh workspace, like a reconnecting socket client does),
+  `Some` shares the named workspace — a subagent inherits its parent's id,
+  a job passes its name.
   The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
@@ -89,8 +90,9 @@ environment.
   also hands each finished summary to the session, which shows it on the channel as
   `Outgoing::Compacting`. `Session::new` takes any
   `CompletionModel` so the hook runs against a mock.
-- `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); `send` is called
-  for every streaming chunk; `end_turn` finalizes the turn.
+- `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); a `recv` of `None`
+  hangs the channel up — the session ends and hands the channel back to its `serve`;
+  `send` is called for every streaming chunk; `end_turn` finalizes the turn.
 - `src/channels/oneshot.rs` — `Oneshot`: a headless one-turn `Channel` (`recv`
   yields the task once, then `None`), which captures the trailing run of streamed
   `Text` in its `report` field — tool activity starts a new run, reasoning and
@@ -108,7 +110,14 @@ environment.
   closed" when the daemon dies.
 - `src/channels/telegram.rs` — Telegram channel (built from the config's token and
   user id): long-polls `getUpdates`, accepts
-  private messages from that user only. Streams progress as
+  private messages from that user only, and offers `/new` in the command menu
+  (`setMyCommands`). `/new` — recognized by its `bot_command` entity, `@botname`
+  suffix and arguments allowed — acks and hangs the channel up (`recv` returns
+  `None`). `serve` — the twin of `socket::serve` — runs a fresh
+  session over the channel `Session::serve` handed back (keeping the update
+  offset, with a fresh workspace id); a failed session ends `serve` with `Err` (a supervisor restart
+  rebuilds the channel); a `/new` sent mid-turn lands after the turn ends.
+  Streams progress as
   `sendRichMessageDraft` (throttled to 1/s), sends the final message via
   `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
   results render as `<details>` blocks (an in-flight tool call is a bare summary
@@ -118,7 +127,7 @@ environment.
   losslessly by `end_turn` as several consecutive `sendRichMessage` messages,
   split at block boundaries (a block that alone exceeds the limit is also split
   at line breaks).
-  Note: `sendRichMessage*` are non-standard Bot API methods (custom fork).
+  Note: `sendRichMessage*` are Rich Messages, standard since Bot API 10.1.
 - `src/jobs.rs` — the scheduler for the config's `jobs`: one sequential loop (the
   `cron` and time-zone math is `croner`, local time) that always runs the job
   whose fire time comes first, replaying fire times that came due during earlier

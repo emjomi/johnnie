@@ -1,9 +1,3 @@
-use std::{
-    io,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
-
 use anyhow::Result;
 use futures::StreamExt;
 use johnnie::{Outgoing, workspace_path};
@@ -24,20 +18,16 @@ use crate::{
     tools::ToolName,
 };
 
-const SESSION_IDLE_TIMEOUT: Duration = Duration::from_mins(15);
 const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and a
 /// workspace named by its `id` under the private root (the `run_bash` `/tmp`
-/// dir). The dir outlives the session, until the system sweeps `/tmp`
-/// or this session's idle reset clears it.
+/// dir). The dir outlives the session, until the system sweeps `/tmp`.
 pub struct Session<C: Channel> {
     id: String,
     agent: Agent,
     channel: C,
-    workspace: PathBuf,
     history: Vec<Message>,
-    last_turn: Option<Instant>,
     compaction: Compaction,
 }
 
@@ -94,14 +84,12 @@ impl<C: Channel> Session<C> {
             id,
             agent,
             channel,
-            workspace,
             history: Vec::new(),
-            last_turn: None,
             compaction,
         })
     }
 
-    /// Serves the channel until the client disconnects, then hands it back.
+    /// Serves the channel until it hangs up, then hands it back.
     #[tracing::instrument(name = "session", skip_all, fields(id = %self.id))]
     pub async fn serve(mut self) -> Result<C> {
         loop {
@@ -109,42 +97,13 @@ impl<C: Channel> Session<C> {
                 return Ok(self.channel);
             };
 
-            if self.is_idle() {
-                self.reset().await;
-            }
-
             self.turn(&text).await?;
 
             // a channel that can't deliver a turn must not take the daemon down
             if let Err(err) = self.channel.end_turn().await {
                 warn!("end_turn failed ({err:#})");
             }
-
-            self.last_turn = Some(Instant::now());
         }
-    }
-
-    fn is_idle(&self) -> bool {
-        self.last_turn
-            .is_some_and(|time| time.elapsed() >= SESSION_IDLE_TIMEOUT)
-    }
-
-    async fn reset(&mut self) {
-        // only an owning session gets here: a subagent shares its parent's dir
-        // and its Oneshot channel never goes idle
-        if let Err(err) = tokio::fs::remove_dir_all(&self.workspace).await
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            warn!("failed to clear {} ({err:#})", self.workspace.display());
-            // a partial reset would desync history from tmp: keep both
-            return;
-        }
-        self.history.clear();
-        self.compaction.reset();
-        info!(
-            "cleared history and {} after idle timeout",
-            self.workspace.display()
-        );
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {

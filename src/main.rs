@@ -11,7 +11,7 @@ use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
-    channels::{socket, telegram::Telegram},
+    channels::{socket, telegram},
     config::Config,
     session::Session,
     tools::ToolName,
@@ -48,26 +48,35 @@ async fn main() -> Result<()> {
         context_size,
         config.preamble.clone(),
     ));
-    let telegram = tokio::spawn({
+    let telegram = {
+        // the socket closure below moves `model` and `config.preamble`
         let model = model.clone();
         let preamble = config.preamble.clone();
-        let telegram = config.channels.telegram;
-        async move {
-            Session::new(
-                None,
-                model,
-                context_size,
-                Telegram::new(&telegram.token, telegram.user_id),
-                &preamble,
-                ToolName::ALL,
-                0,
-            )
-            .await?
-            .serve()
-            .await
-            .map(drop)
-        }
-    });
+        tokio::spawn(telegram::serve(
+            telegram::Telegram::new(
+                &config.channels.telegram.token,
+                config.channels.telegram.user_id,
+            ),
+            move |channel| {
+                let model = model.clone();
+                let preamble = preamble.clone();
+                async move {
+                    Session::new(
+                        None,
+                        model,
+                        context_size,
+                        channel,
+                        &preamble,
+                        ToolName::ALL,
+                        0,
+                    )
+                    .await?
+                    .serve()
+                    .await
+                }
+            },
+        ))
+    };
     let accept = tokio::spawn(socket::serve(move |channel| {
         let model = model.clone();
         let preamble = config.preamble.clone();

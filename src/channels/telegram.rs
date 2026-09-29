@@ -1,8 +1,11 @@
-use std::time::{Duration, Instant};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use johnnie::Outgoing;
@@ -13,6 +16,23 @@ const RICH_LIMIT: usize = 32_768;
 const BLOCK_SEP: &str = "\n\n";
 const DRAFT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
+const NEW_SESSION_ACK: &str = "New session started.";
+const NEW_COMMAND: &str = "new";
+
+/// The twin of [`super::socket::serve`]: runs a fresh session over the channel
+/// the last one handed back, so the update offset survives `/new`; a failed
+/// session ends `serve` with `Err`.
+pub async fn serve<F, Fut>(mut channel: Telegram, make_session: F) -> Result<()>
+where
+    F: Fn(Telegram) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Telegram>> + Send + 'static,
+{
+    channel.set_my_commands().await;
+    loop {
+        channel = make_session(channel).await?;
+        info!("telegram session ended");
+    }
+}
 
 #[derive(Deserialize)]
 struct User {
@@ -25,10 +45,17 @@ struct Chat {
 }
 
 #[derive(Deserialize)]
+struct Entity {
+    r#type: String,
+    offset: usize,
+}
+
+#[derive(Deserialize)]
 struct Message {
     from: Option<User>,
     chat: Chat,
     text: Option<String>,
+    entities: Option<Vec<Entity>>,
 }
 
 #[derive(Deserialize)]
@@ -110,24 +137,12 @@ impl Telegram {
             parts: Vec::new(),
         }
     }
-    async fn send_rich(&self, method: &str, draft_id: Option<u64>, markdown: &str) -> Result<()> {
-        let body = match draft_id {
-            Some(draft_id) => json!({
-                "chat_id": self.user_id,
-                "draft_id": draft_id,
-                "rich_message": { "markdown": markdown },
-            }),
-            None => json!({
-                "chat_id": self.user_id,
-                "rich_message": { "markdown": markdown },
-            }),
-        };
-
+    async fn post(&self, method: &str, body: &Value) -> Result<()> {
         // Don't expose the bot token in errors.
-        let response: ApiResponse<serde_json::Value> = self
+        let response: ApiResponse<Value> = self
             .client
             .post(format!("{}/{method}", self.bot_url))
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|err| err.without_url())
@@ -145,6 +160,30 @@ impl Telegram {
 
         Ok(())
     }
+    async fn set_my_commands(&self) {
+        let body = json!({
+            "commands": [{ "command": NEW_COMMAND, "description": "Start a new session" }],
+        });
+        // a failure is only cosmetic
+        if let Err(err) = self.post("setMyCommands", &body).await {
+            warn!("setMyCommands failed ({err:#})");
+        }
+    }
+    async fn send_draft(&self, draft_id: u64, markdown: &str) -> Result<()> {
+        let body = json!({
+            "chat_id": self.user_id,
+            "draft_id": draft_id,
+            "rich_message": { "markdown": markdown },
+        });
+        self.post("sendRichMessageDraft", &body).await
+    }
+    async fn send_message(&self, markdown: &str) -> Result<()> {
+        let body = json!({
+            "chat_id": self.user_id,
+            "rich_message": { "markdown": markdown },
+        });
+        self.post("sendRichMessage", &body).await
+    }
     async fn draft(&mut self) {
         if self
             .last_draft
@@ -160,10 +199,7 @@ impl Telegram {
 
         self.last_draft = Some(Instant::now());
 
-        if let Err(err) = self
-            .send_rich("sendRichMessageDraft", Some(self.draft_id), &markdown)
-            .await
-        {
+        if let Err(err) = self.send_draft(self.draft_id, &markdown).await {
             warn!("draft failed ({err:#})");
         }
     }
@@ -280,6 +316,37 @@ fn tool_summary(name: &str, args: &str) -> String {
 fn details(open: bool, summary: &str, body: &str) -> String {
     let open = if open { " open" } else { "" };
     format!("<details{open}><summary>{summary}</summary>\n{body}\n</details>")
+}
+
+/// Only a 4xx — 429 and 409 aside — or an `ok: false` reply fails the same
+/// way again; everything else is retryable.
+fn is_retryable(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+            match err.status() {
+                // 429 (throttling) and 409 (a competing poller) pass on their own
+                Some(status) if status.is_client_error() => matches!(status.as_u16(), 429 | 409),
+                // a transport failure and a 5xx are worth another try
+                _ => true,
+            }
+        })
+    })
+}
+
+/// The message is the `/name` command: Telegram marks it with a `bot_command`
+/// entity at offset 0; the first token may carry an `@botname` suffix.
+fn is_command(text: &str, entities: Option<&[Entity]>, name: &str) -> bool {
+    let command = format!("/{name}");
+    entities
+        .unwrap_or_default()
+        .iter()
+        .any(|entity| entity.r#type == "bot_command" && entity.offset == 0)
+        && text.split_whitespace().next().is_some_and(|first| {
+            first
+                .split_once('@')
+                .map_or(first, |(cmd, _)| cmd)
+                .eq_ignore_ascii_case(&command)
+        })
 }
 
 /// Splits a rendered part into API-sized blocks.
@@ -428,12 +495,7 @@ impl Channel for Telegram {
             let updates = match self.get_updates(30).await {
                 Ok(updates) => updates,
                 Err(err) => {
-                    if !err.is::<reqwest::Error>()
-                        || err
-                            .downcast_ref::<reqwest::Error>()
-                            .and_then(reqwest::Error::status)
-                            .is_some_and(|status| status.is_client_error() && status != 429)
-                    {
+                    if !is_retryable(&err) {
                         return Err(err);
                     }
 
@@ -456,6 +518,13 @@ impl Channel for Telegram {
                 let Some(text) = message.text else {
                     continue;
                 };
+                if is_command(&text, message.entities.as_deref(), NEW_COMMAND) {
+                    // a command sent mid-turn lands here only after its turn ends
+                    if let Err(err) = self.send_message(NEW_SESSION_ACK).await {
+                        warn!("failed to ack /new ({err:#})");
+                    }
+                    return Ok(None);
+                }
                 self.draft_id += 1;
                 self.last_draft = None;
                 return Ok(Some(text));
@@ -482,7 +551,7 @@ impl Channel for Telegram {
         self.last_draft = None;
         let mut failure = None;
         for message in pack(parts.iter().flat_map(part_blocks)) {
-            if let Err(err) = self.send_rich("sendRichMessage", None, &message).await {
+            if let Err(err) = self.send_message(&message).await {
                 failure.get_or_insert(err);
             }
         }
@@ -493,6 +562,93 @@ impl Channel for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entity(kind: &str, offset: usize) -> Entity {
+        Entity {
+            r#type: kind.into(),
+            offset,
+        }
+    }
+
+    #[test]
+    fn commands_are_recognized_by_their_leading_bot_command_entity() {
+        let tagged = [entity("bot_command", 0)];
+        for text in ["/new", "/New", "/NEW@johnnie_bot", "/new right now"] {
+            assert!(is_command(text, Some(&tagged), "new"), "{text}");
+        }
+        assert!(!is_command("/new", None, "new"));
+        assert!(!is_command("/new", Some(&[entity("bold", 0)]), "new"));
+        assert!(!is_command(
+            "do it /new",
+            Some(&[entity("bot_command", 5)]),
+            "new"
+        ));
+        assert!(!is_command("/newbie", Some(&tagged), "new"));
+        assert!(!is_command("renew", Some(&tagged), "new"));
+    }
+
+    fn client() -> reqwest::Client {
+        // no_proxy: tests must not reach the loopback server through a proxy
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    /// A real request rejected with `status`, wrapped the way `get_updates`
+    /// wraps its failures.
+    async fn rejected(status: u16) -> anyhow::Error {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let responder = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).await;
+            let reply =
+                format!("HTTP/1.1 {status} x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let err = client()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        responder.await.unwrap();
+        anyhow::Error::new(err).context("getUpdates request")
+    }
+
+    #[tokio::test]
+    async fn transport_failures_are_retryable_even_when_wrapped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener); // nothing listens anymore: connecting fails
+        let err = anyhow::Error::new(
+            client()
+                .get(&url)
+                .send()
+                .await
+                .map(|_| ())
+                .map_err(|err| err.without_url())
+                .unwrap_err(),
+        );
+        assert!(is_retryable(&err));
+        assert!(is_retryable(&err.context("getUpdates request")));
+    }
+
+    #[tokio::test]
+    async fn a_4xx_is_fatal_while_throttling_conflict_and_server_errors_are_retried() {
+        assert!(!is_retryable(&rejected(400).await));
+        assert!(is_retryable(&rejected(429).await));
+        assert!(is_retryable(&rejected(409).await));
+        assert!(is_retryable(&rejected(500).await));
+    }
+
+    #[test]
+    fn an_ok_false_reply_is_fatal() {
+        let err = anyhow::anyhow!("getUpdates: Unauthorized").context("getUpdates body");
+        assert!(!is_retryable(&err));
+    }
 
     fn telegram(parts: Vec<Part>) -> Telegram {
         Telegram {
