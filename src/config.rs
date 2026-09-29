@@ -26,14 +26,22 @@ pub struct Provider {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Telegram {
+    pub enabled: bool,
     pub token: String,
     pub user_id: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Socket {
+    pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Channels {
     pub telegram: Telegram,
+    pub socket: Socket,
 }
 
 #[derive(Deserialize)]
@@ -109,7 +117,10 @@ mod tests {
                     "base_url": "u", "api_key": "k",
                     "model": {{ "name": "m", "context_size": 1 }}
                 }},
-                "channels": {{ "telegram": {{ "token": "t", "user_id": 0 }} }},
+                "channels": {{
+                    "telegram": {{ "enabled": true, "token": "t", "user_id": 0 }},
+                    "socket": {{ "enabled": true }}
+                }},
                 "preamble": "",
                 "jobs": {jobs}
             }}"#

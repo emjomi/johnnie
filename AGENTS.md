@@ -24,9 +24,14 @@ or zero-`context_size` config stops the daemon:
 | Section | Fields | Purpose |
 |---|---|---|
 | `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint, key, and model; the context size is what compaction is timed off |
-| `channels.telegram` | `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
+| `channels.telegram` | `enabled`, `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
+| `channels.socket` | `enabled` | the Unix-socket channel `johnnie-cli` talks to |
 | `preamble` | | the agent's system prompt |
 | `jobs` | `name`, `cron`, `prompt`, `tools` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the workspace dir), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), the non-empty prompt of each run, and its toolset |
+
+`enabled` is required of every channel: one switched off is never started (the
+bot is not polled, the socket is not bound), so with both switched off the daemon
+runs only its `jobs`.
 
 `.env` in the repo root (gitignored, loaded via `dotenv`) keeps only environment
 variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`) and
@@ -49,13 +54,14 @@ environment.
   a private dir, mode 0700 — used for the `/tmp/johnnie-<uid>` root and the
   session workspaces inside it).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
-  `config.json` in the working directory (`provider`, `channels.telegram`, `preamble`, `jobs`).
+  `config.json` in the working directory (`provider`, `channels`, `preamble`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
-  the `jobs` scheduler, `telegram::serve` and `socket::serve` as separate tokio tasks — both
-  channel modules loop a `Session` factory (one `Session` per socket connection, a client
-  hanging up just ends its session, quietly; `/new` ends the Telegram session and a fresh one
-  is made over the same channel). Designed to run under
-  a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
+  the `jobs` scheduler and the enabled channels as tasks in one `JoinSet` (a channel whose
+  `enabled` is false is not started at all), ending the daemon as soon as one task ends —
+  dropping the set aborts the rest. Both channel modules loop a `Session` factory (one
+  `Session` per socket connection, a client hanging up just ends its session, quietly; `/new`
+  ends the Telegram session and a fresh one is made over the same channel). Designed to run
+  under a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
   and a workspace `/tmp/johnnie-<uid>/<id>` (mode 0700, created on the first

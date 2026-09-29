@@ -42,17 +42,17 @@ async fn main() -> Result<()> {
         .build()?;
     let model = client.completion_model(config.provider.model.name);
 
-    let jobs = tokio::spawn(jobs::serve(
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(jobs::serve(
         config.jobs,
         model.clone(),
         context_size,
         config.preamble.clone(),
     ));
-    let telegram = {
-        // the socket closure below moves `model` and `config.preamble`
+    if config.channels.telegram.enabled {
         let model = model.clone();
         let preamble = config.preamble.clone();
-        tokio::spawn(telegram::serve(
+        tasks.spawn(telegram::serve(
             telegram::Telegram::new(
                 &config.channels.telegram.token,
                 config.channels.telegram.user_id,
@@ -75,33 +75,40 @@ async fn main() -> Result<()> {
                     .await
                 }
             },
-        ))
-    };
-    let accept = tokio::spawn(socket::serve(move |channel| {
-        let model = model.clone();
-        let preamble = config.preamble.clone();
-        async move {
-            Session::new(
-                None,
-                model,
-                context_size,
-                channel,
-                &preamble,
-                ToolName::ALL,
-                0,
-            )
-            .await?
-            .serve()
-            .await
-            .map(drop)
-        }
-    }));
-
-    tokio::select! {
-        result = jobs => result??,
-        result = telegram => result??,
-        result = accept => result??,
+        ));
+    } else {
+        info!("telegram channel is disabled");
     }
+    if config.channels.socket.enabled {
+        let preamble = config.preamble;
+        tasks.spawn(socket::serve(move |channel| {
+            let model = model.clone();
+            let preamble = preamble.clone();
+            async move {
+                Session::new(
+                    None,
+                    model,
+                    context_size,
+                    channel,
+                    &preamble,
+                    ToolName::ALL,
+                    0,
+                )
+                .await?
+                .serve()
+                .await
+                .map(drop)
+            }
+        }));
+    } else {
+        info!("socket channel is disabled");
+    }
+
+    // the daemon ends with the first task that ends; dropping the set aborts the rest
+    tasks
+        .join_next()
+        .await
+        .expect("the scheduler is always in the set")??;
 
     Ok(())
 }
