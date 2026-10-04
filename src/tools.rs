@@ -3,15 +3,9 @@ pub mod spawn_agent;
 pub mod web_fetch;
 pub mod web_search;
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
-use rig::{
-    completion::CompletionModel,
-    tool::{
-        IntoToolOutput, PortableDynamicTool, PortableTool, ToolExecutionError,
-        portable_tool_definition,
-    },
-};
+use rig::{DynModel, operation::Completion, tool::server::ToolServer};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -36,22 +30,22 @@ impl ToolName {
         Self::SpawnAgent,
     ];
 
-    pub fn into_tool<M>(
+    /// Builds the tool and adds it to `server`, capturing the session's id,
+    /// workspace, model and generation into the tools that need them.
+    pub fn register(
         self,
+        server: ToolServer,
         id: &str,
         workspace: PathBuf,
-        model: &M,
+        model: &DynModel<Completion>,
         context_size: u64,
         depth: usize,
-    ) -> PortableDynamicTool
-    where
-        M: CompletionModel + Clone + Send + Sync + 'static,
-    {
+    ) -> ToolServer {
         match self {
-            Self::RunBash => into_dynamic(run_bash::RunBash::new(workspace)),
-            Self::WebFetch => into_dynamic(web_fetch::WebFetch),
-            Self::WebSearch => into_dynamic(web_search::WebSearch),
-            Self::SpawnAgent => into_dynamic(spawn_agent::SpawnAgent::new(
+            Self::RunBash => server.tool(run_bash::RunBash::new(workspace)),
+            Self::WebFetch => server.tool(web_fetch::WebFetch),
+            Self::WebSearch => server.tool(web_search::WebSearch),
+            Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
                 model.clone(),
                 context_size,
                 id.to_string(),
@@ -61,40 +55,11 @@ impl ToolName {
     }
 }
 
-// the callback is `'static` and `Fn`, so the tool rides an `Arc`, cloned into each call
-fn into_dynamic<T>(tool: T) -> PortableDynamicTool
-where
-    T: PortableTool + 'static,
-{
-    let definition = portable_tool_definition(&tool);
-    let tool = Arc::new(tool);
-    PortableDynamicTool::new(
-        definition.name,
-        definition.description,
-        definition.parameters,
-        move |args| {
-            let tool = tool.clone();
-            Box::pin(async move {
-                let args = serde_json::from_value(args).map_err(|err| {
-                    ToolExecutionError::invalid_args(format!(
-                        "invalid {} arguments: {err}",
-                        T::NAME
-                    ))
-                })?;
-                tool.call(args)
-                    .await
-                    .map_err(|err| tool.map_error(err))?
-                    .into_tool_output()
-            })
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use rig::{
         test_utils::{MockCompletionModel, MockStreamEvent},
-        tool::{PortableTool, ToolErrorKind},
+        tool::{PortableTool, ToolContext, ToolErrorKind, server::ToolServer},
     };
 
     use super::{ToolName, run_bash, spawn_agent, web_fetch, web_search};
@@ -105,10 +70,7 @@ mod tests {
             (ToolName::RunBash, run_bash::RunBash::NAME),
             (ToolName::WebFetch, web_fetch::WebFetch::NAME),
             (ToolName::WebSearch, web_search::WebSearch::NAME),
-            (
-                ToolName::SpawnAgent,
-                spawn_agent::SpawnAgent::<MockCompletionModel>::NAME,
-            ),
+            (ToolName::SpawnAgent, spawn_agent::SpawnAgent::NAME),
         ];
         for (tool_name, expected) in named {
             assert_eq!(
@@ -120,18 +82,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_args_are_refused_against_the_tool_name() {
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-        let tool = ToolName::SpawnAgent.into_tool("test", std::env::temp_dir(), &model, 10_000, 0);
-        let err = tool
-            .execute(serde_json::json!({ "tools": [] }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ToolErrorKind::InvalidArgs);
+    async fn args_failing_the_schema_are_refused_as_invalid() {
+        let model =
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
+        let handle = ToolName::SpawnAgent
+            .register(
+                ToolServer::new(),
+                "test",
+                std::env::temp_dir(),
+                &model,
+                10_000,
+                0,
+            )
+            .run();
+        // `prompt` is missing: rig fails the schema before the tool ever runs
+        let result = handle
+            .execute("spawn_agent", r#"{"tools": []}"#, &mut ToolContext::new())
+            .await;
         assert!(
-            err.message().contains("spawn_agent"),
-            "the refusal must name the tool: {}",
-            err.message()
+            result.is_error_kind(ToolErrorKind::InvalidArgs),
+            "{result:?}"
         );
     }
 }

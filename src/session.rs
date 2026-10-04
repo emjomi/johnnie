@@ -2,11 +2,12 @@ use anyhow::Result;
 use futures::StreamExt;
 use johnnie::{Outgoing, workspace_path};
 use rig::{
+    DynModel,
     agent::{Agent, AgentBuilder},
-    completion::CompletionModel,
     message::ToolResultContent,
+    operation::Completion,
     prelude::*,
-    streaming::{StreamedAssistantContent, StreamedUserContent},
+    streaming::{Item, StreamEvent, StreamedUserContent},
     tool::server::ToolServer,
 };
 use tracing::{info, warn};
@@ -37,18 +38,15 @@ impl<C: Channel> Session<C> {
     /// parent's id, a job passes its name). `run_bash` creates the dir on
     /// first call. `depth` is the session's generation (`0` is the daemon's
     /// own).
-    pub async fn new<M>(
+    pub fn new(
         id: Option<String>,
-        model: M,
+        model: DynModel<Completion>,
         context_size: u64,
         channel: C,
         preamble: &str,
         tools: impl IntoIterator<Item = ToolName>,
         depth: usize,
-    ) -> Result<Self>
-    where
-        M: CompletionModel + Clone + Send + Sync + 'static,
-    {
+    ) -> Result<Self> {
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let workspace = workspace_path(&id)?;
         // the tool server is assembled by hand so the agent's own registry is
@@ -57,20 +55,14 @@ impl<C: Channel> Session<C> {
         let tool_handle = tools
             .into_iter()
             .fold(ToolServer::new(), |server, name| {
-                server.portable_dynamic_tool(name.into_tool(
-                    &id,
-                    workspace.clone(),
-                    &model,
-                    context_size,
-                    depth,
-                ))
+                name.register(server, &id, workspace.clone(), &model, context_size, depth)
             })
             .run();
         let compactor = Compactor::new(
             model.clone(),
             context_size,
             preamble,
-            tool_handle.get_tool_defs(None).await?,
+            tool_handle.static_tool_defs(),
         );
         let compaction = compactor.handle();
         let agent = AgentBuilder::new(model)
@@ -113,33 +105,32 @@ impl<C: Channel> Session<C> {
             self.history = history;
         }
 
-        let mut stream = self.agent.stream_chat(text, &self.history).await;
+        let mut stream = self.agent.prompt(text).history(&self.history).stream();
         while let Some(item) = stream.next().await {
             match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
-                    StreamedAssistantContent::Text(text) => {
-                        self.channel.send(Outgoing::Text(text.text)).await?;
+                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event))) => match event {
+                    StreamEvent::Text { text, .. } => {
+                        self.channel.send(Outgoing::Text(text)).await?;
                     }
-                    StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                        self.channel.send(Outgoing::Reasoning(reasoning)).await?;
-                    }
-                    StreamedAssistantContent::ToolCall { tool_call, .. } => {
-                        info!(
-                            "tool call {} {}",
-                            tool_call.function.name, tool_call.function.arguments
-                        );
-                        self.channel
-                            .send(Outgoing::ToolCall {
-                                name: tool_call.function.name,
-                                args: tool_call.function.arguments.to_string(),
-                            })
-                            .await?;
+                    StreamEvent::Reasoning { text, .. } => {
+                        self.channel.send(Outgoing::Reasoning(text)).await?;
                     }
                     _ => {}
                 },
+                Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
+                    info!(
+                        "tool call {} {}",
+                        tool_call.function.name, tool_call.function.arguments
+                    );
+                    self.channel
+                        .send(Outgoing::ToolCall {
+                            name: tool_call.function.name.to_string(),
+                            args: tool_call.function.arguments.to_string(),
+                        })
+                        .await?;
+                }
                 Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
                     tool_result,
-                    ..
                 })) => {
                     let output = tool_result
                         .content

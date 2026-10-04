@@ -2,7 +2,7 @@ use std::{future::pending, time::Duration};
 
 use anyhow::{Context, Result};
 use jiff::{Timestamp, Zoned};
-use rig::completion::CompletionModel;
+use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -16,10 +16,12 @@ const REPORT_STAMP: &str = "%Y-%m-%dT%H:%M:%S%.3f";
 /// Runs the config's jobs sequentially by fire time, replaying the fire times
 /// due during a run instead of skipping them. A never-firing expression is
 /// fatal at startup; a failing run is only logged. Never returns.
-pub async fn serve<M>(jobs: Vec<Job>, model: M, context_size: u64, preamble: String) -> Result<()>
-where
-    M: CompletionModel + Clone + Send + Sync + 'static,
-{
+pub async fn serve(
+    jobs: Vec<Job>,
+    model: DynModel<Completion>,
+    context_size: u64,
+    preamble: String,
+) -> Result<()> {
     if jobs.is_empty() {
         // stay alive like the other channels: a returning task would take the daemon down
         return pending::<Result<()>>().await;
@@ -64,10 +66,12 @@ where
 
 /// One job run: a fresh headless session over `Oneshot` in the job's own
 /// workspace, its report saved under `runs/`.
-async fn run<M>(job: &Job, model: &M, context_size: u64, preamble: &str) -> Result<()>
-where
-    M: CompletionModel + Clone + Send + Sync + 'static,
-{
+async fn run(
+    job: &Job,
+    model: &DynModel<Completion>,
+    context_size: u64,
+    preamble: &str,
+) -> Result<()> {
     info!("job {} starting", job.name);
     let session = Session::new(
         Some(job.name.clone()),
@@ -77,8 +81,7 @@ where
         preamble,
         job.tools.clone(),
         0,
-    )
-    .await?;
+    )?;
     let channel = session.serve().await?;
 
     let report = channel.report.trim();
@@ -122,7 +125,8 @@ mod tests {
     #[tokio::test]
     async fn a_cron_that_never_fires_stops_the_scheduler() {
         // every February 30th: parsable, but there is no next fire time
-        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let model =
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let err = serve(vec![job("0 0 0 30 2 *")], model, 10_000, String::new())
             .await
             .unwrap_err();

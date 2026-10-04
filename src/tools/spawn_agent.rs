@@ -1,5 +1,6 @@
 use rig::{
-    completion::CompletionModel,
+    DynModel,
+    operation::Completion,
     tool::{PortableTool, ToolExecutionError},
 };
 use tokio::task::JoinSet;
@@ -24,15 +25,15 @@ pub struct SpawnAgentArgs {
 /// Delegates the task to a fresh subagent session and returns its final
 /// report; the subagent inherits this session's id and so shares its
 /// `run_bash` workspace.
-pub struct SpawnAgent<M> {
-    model: M,
+pub struct SpawnAgent {
+    model: DynModel<Completion>,
     context_size: u64,
     id: String,
     depth: usize,
 }
 
-impl<M> SpawnAgent<M> {
-    pub fn new(model: M, context_size: u64, id: String, depth: usize) -> Self {
+impl SpawnAgent {
+    pub fn new(model: DynModel<Completion>, context_size: u64, id: String, depth: usize) -> Self {
         Self {
             model,
             context_size,
@@ -42,10 +43,7 @@ impl<M> SpawnAgent<M> {
     }
 }
 
-impl<M> PortableTool for SpawnAgent<M>
-where
-    M: CompletionModel + Clone + Send + Sync + 'static,
-{
+impl PortableTool for SpawnAgent {
     const NAME: &'static str = "spawn_agent";
 
     type Args = SpawnAgentArgs;
@@ -86,7 +84,6 @@ where
             args.tools,
             self.depth + 1,
         )
-        .await
         .map_err(|err| {
             ToolExecutionError::other(format!("The subagent session failed to start ({err:#})."))
         })?;
@@ -123,9 +120,9 @@ mod tests {
 
     use super::*;
 
-    fn spawn_agent(turns: Vec<Vec<MockStreamEvent>>) -> SpawnAgent<MockCompletionModel> {
+    fn spawn_agent(turns: Vec<Vec<MockStreamEvent>>) -> SpawnAgent {
         SpawnAgent::new(
-            MockCompletionModel::from_stream_turns(turns),
+            MockCompletionModel::from_stream_turns(turns).erase(),
             10_000,
             "test".into(),
             0,
@@ -164,7 +161,7 @@ mod tests {
     #[tokio::test]
     async fn a_subagent_at_the_maximum_depth_is_not_spawned() {
         let agent = SpawnAgent::new(
-            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()),
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase(),
             10_000,
             "test".into(),
             MAX_SUBAGENT_DEPTH,

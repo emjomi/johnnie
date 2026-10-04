@@ -6,7 +6,7 @@ mod session;
 mod tools;
 
 use anyhow::Result;
-use rig::{client::CompletionClient, providers::openai};
+use rig::providers::openai::OpenAIConfig;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -36,11 +36,12 @@ async fn main() -> Result<()> {
         config.provider.model.name
     );
 
-    let client = openai::CompletionsClient::builder()
-        .base_url(config.provider.base_url)
-        .api_key(config.provider.api_key)
-        .build()?;
-    let model = client.completion_model(config.provider.model.name);
+    let client = OpenAIConfig::new(config.provider.api_key)
+        .with_base_url(config.provider.base_url)
+        .client();
+    // `chat` pins the Chat Completions wire the OpenAI-compatible endpoints
+    // this runs against expect, whatever the dialect's default completion route
+    let model = client.chat(config.provider.model.name).erase();
 
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(jobs::serve(
@@ -69,8 +70,7 @@ async fn main() -> Result<()> {
                         &preamble,
                         ToolName::ALL,
                         0,
-                    )
-                    .await?
+                    )?
                     .serve()
                     .await
                 }
@@ -93,8 +93,7 @@ async fn main() -> Result<()> {
                     &preamble,
                     ToolName::ALL,
                     0,
-                )
-                .await?
+                )?
                 .serve()
                 .await
                 .map(drop)

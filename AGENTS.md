@@ -80,7 +80,7 @@ environment.
   Every tool call is logged at `info` (session id + name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
-- `src/compaction.rs` — `Compactor<M>`: an agent hook that, once the last model call
+- `src/compaction.rs` — `Compactor`: an agent hook that, once the last model call
   of a session reached `COMPACTION_THRESHOLD` of `CONTEXT_SIZE`, asks the same model
   to summarize what the model has already seen and sends it onwards as a
   `RequestPatch::history`. A patch reaches only the call it is made for (rig records a
@@ -94,8 +94,8 @@ environment.
   keeps what the summary does not cover), or, if the turn never reported a final
   response, the history the next turn starts from; `Compaction::take_notices`
   also hands each finished summary to the session, which shows it on the channel as
-  `Outgoing::Compacting`. `Session::new` takes any
-  `CompletionModel` so the hook runs against a mock.
+  `Outgoing::Compacting`. `Session::new` takes a `DynModel<Completion>` (a model
+  erased from any concrete one, so the hook runs against rig's `MockCompletionModel`).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); a `recv` of `None`
   hangs the channel up — the session ends and hands the channel back to its `serve`;
   `send` is called for every streaming chunk; `end_turn` finalizes the turn.
@@ -145,10 +145,11 @@ environment.
   startup, a failing run just logs.
 - `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools, and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
-  (`ToolName::into_tool(id, workspace, model, context_size, depth)` erases it through
-  rig's `PortableDynamicTool`; `run_bash` gets the session's workspace path,
-  `spawn_agent` inherits the id). A session's `ToolServer` is assembled dynamically from the
-  names it was given.
+  (`ToolName::register(server, id, workspace, model, context_size, depth)` adds the
+  concrete tool to a `ToolServer` — rig implements `Tool` for every `PortableTool`,
+  so no erasing wrapper is needed; `run_bash` gets the session's workspace path,
+  `spawn_agent` the model and the inherited id). A session's `ToolServer` is assembled
+  dynamically from the names it was given.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
   `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp
   dir); the `Args` struct derives `Deserialize` +
