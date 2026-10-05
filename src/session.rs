@@ -22,8 +22,8 @@ use crate::{
 const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and a
-/// workspace named by its `id` under the private root (the `run_bash` `/tmp`
-/// dir). The dir outlives the session, until the system sweeps `/tmp`.
+/// workspace named by its `id` under `$XDG_STATE_HOME`/johnnie/sessions (the
+/// `run_bash` sandbox's `/tmp`). Nothing ever deletes it.
 pub struct Session<C: Channel> {
     id: String,
     agent: Agent,
@@ -33,7 +33,7 @@ pub struct Session<C: Channel> {
 }
 
 impl<C: Channel> Session<C> {
-    /// `id` names the session's workspace under the private root: `None` mints
+    /// `id` names the session's workspace under the state home: `None` mints
     /// a uuid, `Some` shares the named workspace (`spawn_agent` passes the
     /// parent's id, a job passes its name). `run_bash` creates the dir on
     /// first call. `depth` is the session's generation (`0` is the daemon's

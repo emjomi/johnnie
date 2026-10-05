@@ -1,10 +1,10 @@
 use std::{
-    env, io,
+    fs, io,
     path::PathBuf,
     process::{Command, Stdio},
 };
 
-use johnnie::{ensure_dir, root_path};
+use johnnie::home;
 use rig::tool::PortableTool;
 
 use super::TOOL_OUTPUT_LIMIT;
@@ -17,14 +17,14 @@ pub struct RunBashArgs {
     command: String,
 }
 
-/// Runs bash in a sandbox whose writable `/tmp` is the session's private dir.
+/// Runs bash in a sandbox whose writable `/tmp` is the session's workspace dir.
 pub struct RunBash {
-    tmp_dir: PathBuf,
+    workspace: PathBuf,
 }
 
 impl RunBash {
-    pub fn new(tmp_dir: PathBuf) -> Self {
-        Self { tmp_dir }
+    pub fn new(workspace: PathBuf) -> Self {
+        Self { workspace }
     }
 }
 
@@ -47,15 +47,12 @@ impl PortableTool for RunBash {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        let tmp_dir = self.tmp_dir.clone();
+        let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
-            let home = env::var("HOME").map_err(|_| io::Error::other("HOME is not set"))?;
-            // recreate the directories if a /tmp sweep removed them
-            ensure_dir(&root_path()?)?;
-            ensure_dir(&tmp_dir)?;
+            fs::create_dir_all(&workspace)?;
             let output = Command::new("bwrap")
                 .args(["--ro-bind", "/", "/"])
-                .args(["--bind", &tmp_dir.to_string_lossy(), "/tmp"])
+                .args(["--bind", &workspace.to_string_lossy(), "/tmp"])
                 .args(["--dev", "/dev"])
                 .args(["--proc", "/proc"])
                 .args([
@@ -69,7 +66,7 @@ impl PortableTool for RunBash {
                 ])
                 .arg("--clearenv")
                 .args(["--setenv", "PATH", SANDBOX_PATH])
-                .args(["--setenv", "HOME", home.as_str()])
+                .args(["--setenv", "HOME", &home()?.to_string_lossy()])
                 .args(["--setenv", "TMPDIR", "/tmp"])
                 .args(["--chdir", "/tmp"])
                 .arg("--")

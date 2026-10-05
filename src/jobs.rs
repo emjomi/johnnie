@@ -6,7 +6,7 @@ use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use johnnie::{ensure_dir, root_path, workspace_path};
+use johnnie::workspace_path;
 
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
 
@@ -89,12 +89,12 @@ async fn run(
         warn!("job {} ended without a report: nothing saved", job.name);
         return Ok(());
     }
-    // the root may be gone after a /tmp sweep, or a job may fire before the socket server binds it
-    ensure_dir(&root_path()?)?;
-    let workspace = workspace_path(&job.name)?;
-    ensure_dir(&workspace)?;
-    let runs = workspace.join("runs");
-    ensure_dir(&runs)?;
+    // a job can fire before any session ran a tool, so the workspace chain
+    // may still be missing
+    let runs = workspace_path(&job.name)?.join("runs");
+    tokio::fs::create_dir_all(&runs)
+        .await
+        .with_context(|| format!("failed to create {}", runs.display()))?;
     let stamp = Zoned::now().strftime(REPORT_STAMP).to_string();
     let path = runs.join(format!("{stamp}.md"));
     tokio::fs::write(&path, format!("{report}\n"))

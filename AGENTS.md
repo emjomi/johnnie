@@ -17,9 +17,9 @@ The `johnnie-cli` binary is a client that talks to the daemon through that socke
 
 ## Configuration
 
-`config.json` in the working directory of the daemon (gitignored; every section
-and field is listed below), read once at startup — a missing, unparsable,
-or zero-`context_size` config stops the daemon:
+`config.json` lives in `$XDG_CONFIG_HOME/johnnie` (fallback `~/.config/johnnie`;
+every section and field is listed below), read once at startup — a missing,
+unparsable, or zero-`context_size` config stops the daemon:
 
 | Section | Fields | Purpose |
 |---|---|---|
@@ -39,22 +39,30 @@ variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`) and
 
 The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
 starts the interactive session with that message already sent as its first turn.
-The socket path is not configurable:
-`/tmp/johnnie-<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`);
-`johnnie-cli` does not read `.env` — both binaries need only `HOME` from the
-environment.
+The socket is `/run/user/<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`),
+session workspaces live in `~/.local/state/johnnie/sessions/<id>`, and the
+config in `~/.config/johnnie/config.json` — all three are the XDG fallbacks,
+used when `$XDG_RUNTIME_DIR` / `$XDG_STATE_HOME` / `$XDG_CONFIG_HOME` are
+unset, empty or relative (per the spec, only an absolute value counts as set).
+`johnnie-cli` does not read `.env` — it needs only `HOME` from the
+environment, so it works from any directory; the daemon keeps reading `.env`
+from its working directory (runit runs it in the repo root).
 
 ## Architecture
 
 - `src/lib.rs` — the wire protocol shared by both binaries: the `Outgoing` event
   enum, and the `TURN_END` sentinel line (`null`, never a valid `Outgoing`) that
-  marks the turn end; newline-delimited JSON over the socket. Also `root_path()`,
-  `socket_path()`, `workspace_path(id)` (`root_path()` joined with a session id —
-  the single place workspace paths are built) and `ensure_dir()` (create and lock
-  a private dir, mode 0700 — used for the `/tmp/johnnie-<uid>` root and the
-  session workspaces inside it).
+  marks the turn end; newline-delimited JSON over the socket. Also the XDG
+  paths both binaries resolve: `xdg_dir()` (an XDG basedir value counts as set
+  only when absolute), `runtime_path()`
+  (the XDG runtime dir: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` by default),
+  `socket_path()` (the socket inside it), `workspace_path(id)`
+  (`johnnie/sessions/<id>` under `$XDG_STATE_HOME`, `~/.local/state` by
+  default — the single place workspace paths are built), `config_path()` (the
+  config file under the XDG config home) and `home()` (`$HOME` as bytes —
+  callers only stat it or pass it on, so non-UTF-8 is fine).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
-  `config.json` in the working directory (`provider`, `channels`, `preamble`, `jobs`).
+  `johnnie::config_path()` (`provider`, `channels`, `preamble`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
   the `jobs` scheduler and the enabled channels as tasks in one `JoinSet` (a channel whose
   `enabled` is false is not started at all), ending the daemon as soon as one task ends —
@@ -64,9 +72,10 @@ environment.
   under a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
-  and a workspace `/tmp/johnnie-<uid>/<id>` (mode 0700, created on the first
+  and a workspace `~/.local/state/johnnie/sessions/<id>` (created on the first
   `run_bash` call, where `run_bash` runs, shared by the session's subagents).
-  The dir outlives the session, until the system sweeps `/tmp` — nothing deletes it.
+  The dir outlives the session — nothing deletes it (the very reason workspaces
+  live under the XDG state home rather than in `/tmp`).
   `Session::new(id, model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth)` builds
   a session from any channel, preamble and toolset; `depth` is the session's
   generation (`0` is the daemon's own), `id` names the session's workspace:
@@ -103,12 +112,12 @@ environment.
   yields the task once, then `None`), which captures the trailing run of streamed
   `Text` in its `report` field — tool activity starts a new run, reasoning and
   compaction do not reset it (`Session::serve` returns the channel).
-- `src/channels/socket.rs` — the socket machinery behind `serve`: a private
-  `bind` (locks the root via `johnnie::ensure_dir`, replaces any old socket,
-  mode 0600, refuses a live listener)
-  and an accept loop spawning one session task per connection (quiet on client
-  hangup); the channel: input lines in, `Outgoing` JSON lines out, a `TURN_END`
-  line at the end of each turn.
+- `src/channels/socket.rs` — the socket machinery behind `serve`: a `bind`
+  (binds `johnnie::socket_path()`, replaces any old socket, mode 0600, refuses
+  a live listener) and an accept loop spawning
+  one session task per connection (quiet on client hangup); the channel: input
+  lines in, `Outgoing` JSON lines out, a `TURN_END` line at the end of each
+  turn.
 - `src/bin/johnnie-cli.rs` — the client: a dedicated task copies stdin lines to
   the socket while `main` reads and renders server events (ANSI colors,
   respects `NO_COLOR`); once connected it clears the screen (only on a
@@ -140,9 +149,9 @@ environment.
   runs in order — nothing overlaps or is skipped. Each
   run is a fresh `Session` over `Oneshot` (depth `0`, the config `preamble`,
   `id` = the job's name); its report is saved to
-  `/tmp/johnnie-<uid>/<name>/runs/<local ISO8601>.md`, an empty report only logs
-  a `warn!`. An unparsable or never-firing cron expression stops the daemon at
-  startup, a failing run just logs.
+  `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md`, an empty
+  report only logs a `warn!`. An unparsable or never-firing cron
+  expression stops the daemon at startup, a failing run just logs.
 - `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools, and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
   (`ToolName::register(server, id, workspace, model, context_size, depth)` adds the
@@ -151,16 +160,17 @@ environment.
   `spawn_agent` the model and the inherited id). A session's `ToolServer` is assembled
   dynamically from the names it was given.
 - `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
-  `rig::tool::PortableTool` (`run_bash` alone holds state: its session's tmp
-  dir); the `Args` struct derives `Deserialize` +
+  `rig::tool::PortableTool` (`run_bash` alone holds state: its session's
+  workspace dir); the `Args` struct derives `Deserialize` +
   `schemars::JsonSchema`, and field doc comments become the schema descriptions.
 
 ### Tools
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
-  read-only, the only writable place is the session's `/tmp` (persists across
-  the whole session and is shared with its subagents, see `src/session.rs`)
-  which is also the cwd, no network,
+  read-only, the only writable place is the session's workspace
+  (`~/.local/state/johnnie/sessions/<id>`, bind-mounted into the sandbox as
+  `/tmp`, which is also the cwd; persists across the whole session and is
+  shared with its subagents, see `src/session.rs`), no network,
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
   captured output plus the exit status or terminating signal on failure
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history

@@ -1,6 +1,8 @@
 use std::{
-    env, fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    env,
+    ffi::OsString,
+    fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -17,127 +19,82 @@ pub enum Outgoing {
 
 pub const TURN_END: &str = "null";
 
+/// The user's home directory: `$HOME`, kept as bytes — every caller only
+/// stats it or passes it to the sandbox, so non-UTF-8 does not matter.
+pub fn home() -> io::Result<OsString> {
+    env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))
+}
+
 /// The current uid, taken from HOME's owner because std exposes no getuid().
 fn owner_uid() -> io::Result<u32> {
-    let home = env::var("HOME").map_err(|_| io::Error::other("HOME is not set"))?;
+    let home = home()?;
     Ok(fs::metadata(&home)
-        .map_err(|err| io::Error::other(format!("failed to read owner of {home}: {err:#}")))?
+        .map_err(|err| {
+            io::Error::other(format!(
+                "failed to read owner of {}: {err:#}",
+                home.display()
+            ))
+        })?
         .uid())
 }
 
-/// The daemon's private root: `/tmp/johnnie-<uid>`.
-pub fn root_path() -> io::Result<PathBuf> {
-    Ok(PathBuf::from(format!("/tmp/johnnie-{}", owner_uid()?)))
+/// The dir an XDG basedir value names: kept only if absolute — per the XDG
+/// spec, an unset, empty or relative value all count as unset.
+fn xdg_dir(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|value| Path::new(value).is_absolute())
+        .map(PathBuf::from)
 }
 
-/// The daemon's socket inside [`root_path`].
+/// The user's XDG runtime dir: `$XDG_RUNTIME_DIR`, else `/run/user/<uid>` —
+/// normally created 0700 by logind.
+pub fn runtime_path() -> io::Result<PathBuf> {
+    Ok(match xdg_dir(env::var_os("XDG_RUNTIME_DIR")) {
+        Some(dir) => dir,
+        None => PathBuf::from(format!("/run/user/{}", owner_uid()?)),
+    })
+}
+
+/// The daemon's socket inside [`runtime_path`].
 pub fn socket_path() -> io::Result<PathBuf> {
-    Ok(root_path()?.join("johnnie.sock"))
+    Ok(runtime_path()?.join("johnnie.sock"))
 }
 
-/// The private workspace dir of a session id inside [`root_path`].
+/// The workspace dir of a session id: `johnnie/sessions/<id>` under
+/// `$XDG_STATE_HOME` (else `$HOME/.local/state`) — state is what the state
+/// home is for, and it outlives a `/tmp` sweep.
 pub fn workspace_path(id: &str) -> io::Result<PathBuf> {
-    Ok(root_path()?.join(id))
+    let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
+        Some(state) => state,
+        None => PathBuf::from(home()?).join(".local/state"),
+    };
+    Ok(state.join("johnnie").join("sessions").join(id))
 }
 
-/// Ensures `path` is a private directory: 0700, owned by the current uid, no
-/// group/world write bits (only they let another local user replace entries
-/// below; root bypasses them). Created if missing, never re-permissioned.
-/// One level deep: the caller secures the parent first.
-pub fn ensure_dir(path: &Path) -> io::Result<()> {
-    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(path)
-        && err.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(io::Error::other(format!(
-            "create {}: {err:#}",
-            path.display()
-        )));
-    }
-    // stat the link itself: a symlink could otherwise impersonate a locked directory
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| io::Error::other(format!("stat {}: {err:#}", path.display())))?;
-    let uid = owner_uid()?;
-    if meta.uid() != uid || !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
-        return Err(io::Error::other(format!(
-            "{} is not a private directory (uid {}, mode {:o})",
-            path.display(),
-            meta.uid(),
-            meta.permissions().mode() & 0o777,
-        )));
-    }
-    Ok(())
+/// The daemon's config: `johnnie/config.json` under `$XDG_CONFIG_HOME`
+/// (else `$HOME/.config`) — config is what the config home is for.
+pub fn config_path() -> io::Result<PathBuf> {
+    let config = match xdg_dir(env::var_os("XDG_CONFIG_HOME")) {
+        Some(config) => config,
+        None => PathBuf::from(home()?).join(".config"),
+    };
+    Ok(config.join("johnnie").join("config.json"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A scratch dir under the system temp; each test owns a distinct name.
-    fn scratch(name: &str) -> PathBuf {
-        let path = env::temp_dir().join(format!("johnnie-test-{name}"));
-        let _ = fs::remove_dir_all(&path);
-        path
-    }
-
     #[test]
-    fn ensure_dir_creates_a_private_dir() {
-        let dir = scratch("create");
-        ensure_dir(&dir).unwrap();
-        let meta = fs::symlink_metadata(&dir).unwrap();
-        assert!(meta.is_dir());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn ensure_dir_accepts_an_existing_private_dir() {
-        let dir = scratch("existing");
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        ensure_dir(&dir).unwrap();
-        ensure_dir(&dir).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn ensure_dir_rejects_shared_write_bits() {
-        for mode in [0o770, 0o702] {
-            let dir = scratch("writable");
-            fs::create_dir(&dir).unwrap();
-            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(ensure_dir(&dir).is_err(), "mode {mode:o} must be rejected");
-            fs::remove_dir_all(&dir).unwrap();
-        }
-    }
-
-    #[test]
-    fn ensure_dir_rejects_a_symlink_and_a_file() {
-        let real = scratch("symlink-real");
-        fs::create_dir(&real).unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
-        let link = env::temp_dir().join("johnnie-test-symlink");
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(ensure_dir(&link).is_err(), "a symlink must be rejected");
-
-        let file = scratch("file");
-        fs::write(&file, b"x").unwrap();
-        assert!(
-            ensure_dir(&file).is_err(),
-            "a regular file must be rejected"
-        );
-
-        fs::remove_file(&link).unwrap();
-        fs::remove_dir_all(&real).unwrap();
-        fs::remove_file(&file).unwrap();
-    }
-
-    #[test]
-    fn workspace_path_joins_the_root() {
+    fn xdg_dir_keeps_only_an_absolute_value() {
+        // per the XDG spec, unset, empty and relative values all count as unset
         assert_eq!(
-            workspace_path("a-id").unwrap(),
-            root_path().unwrap().join("a-id")
+            xdg_dir(Some("/state".into())),
+            Some(PathBuf::from("/state"))
         );
+        assert_eq!(xdg_dir(None), None);
+        assert_eq!(xdg_dir(Some("".into())), None);
+        assert_eq!(xdg_dir(Some("state".into())), None);
     }
 
     #[test]

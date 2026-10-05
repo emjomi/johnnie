@@ -7,7 +7,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use johnnie::{Outgoing, TURN_END, ensure_dir, root_path, socket_path};
+use johnnie::{Outgoing, TURN_END, runtime_path, socket_path};
 
 use super::Channel;
 
@@ -40,12 +40,13 @@ where
     }
 }
 
-/// Binds [`socket_path`] with mode 0600, after [`ensure_dir`] secures its root
-/// directory; refuses to displace a live listener.
+/// Binds [`socket_path`] with mode 0600 in the runtime dir, creating that
+/// dir if missing; refuses to displace a live listener.
 async fn bind() -> Result<UnixListener> {
-    ensure_dir(&root_path()?)?;
+    let dir = runtime_path()?;
+    fs::create_dir_all(&dir).with_context(|| format!("create runtime dir {}", dir.display()))?;
     let path = socket_path()?;
-    // the directory is private, so a live listener can only be another instance
+    // the socket path is per-user, so a live listener can only be another instance
     if UnixStream::connect(&path).await.is_ok() {
         anyhow::bail!("another johnnie is already listening on {}", path.display());
     }

@@ -2,11 +2,10 @@ use std::{collections::HashSet, fs};
 
 use anyhow::{Context, Result, ensure};
 use croner::Cron;
+use johnnie::config_path;
 use serde::Deserialize;
 
 use crate::tools::ToolName;
-
-const CONFIG_PATH: &str = "config.json";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,11 +63,14 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let raw = fs::read_to_string(CONFIG_PATH)
-            .with_context(|| format!("failed to read {CONFIG_PATH}"))?;
-        let config: Self =
-            serde_json::from_str(&raw).with_context(|| format!("failed to parse {CONFIG_PATH}"))?;
-        config.validate()?;
+        let path = config_path()?;
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let config: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("invalid config {}", path.display()))?;
         Ok(config)
     }
 
@@ -76,11 +78,11 @@ impl Config {
         // a zero threshold would ask the model to summarize before every call
         ensure!(
             self.provider.model.context_size > 0,
-            "{CONFIG_PATH}: model.context_size must be positive"
+            "model.context_size must be positive"
         );
         let mut names = HashSet::new();
         for job in &self.jobs {
-            // the name doubles as the workspace dir under the private root,
+            // the name doubles as the workspace dir under the sessions root,
             // so it must be a slug carrying no path syntax
             ensure!(
                 !job.name.is_empty()
@@ -88,17 +90,13 @@ impl Config {
                         .name
                         .bytes()
                         .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')),
-                "{CONFIG_PATH}: job name '{}' must be a slug: lowercase letters, digits, '-' or '_'",
+                "job name '{}' must be a slug: lowercase letters, digits, '-' or '_'",
                 job.name
             );
-            ensure!(
-                names.insert(&job.name),
-                "{CONFIG_PATH}: duplicate job name '{}'",
-                job.name
-            );
+            ensure!(names.insert(&job.name), "duplicate job name '{}'", job.name);
             ensure!(
                 !job.prompt.trim().is_empty(),
-                "{CONFIG_PATH}: job '{}' must have a non-empty prompt",
+                "job '{}' must have a non-empty prompt",
                 job.name
             );
         }
