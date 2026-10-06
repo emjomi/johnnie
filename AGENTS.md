@@ -172,7 +172,12 @@ from its working directory (runit runs it in the repo root).
   `/tmp`, which is also the cwd; persists across the whole session and is
   shared with its subagents, see `src/session.rs`), no network,
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
-  captured output plus the exit status or terminating signal on failure
+  captured output plus the exit status or terminating signal on failure;
+  a command is killed after `RUN_BASH_TIMEOUT` (10 min) and the result says so —
+  a hung command must not stall the sequential jobs scheduler; the child is
+  `kill_on_drop`, so a timeout (or a dropped tool call) SIGKILLs the sandbox
+  now (bwrap is its pid namespace's init, so its whole process tree dies) and
+  tokio reaps it in the background
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
   and compaction, inheriting the parent's id and `run_bash` workspace) served over `Oneshot`, and returns its final
   report as the tool result; the caller names the subagent's tools
