@@ -2,7 +2,7 @@ use dom_query::Document;
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use rig::tool::PortableTool;
 
-use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT};
+use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT, WEB_CLIENT, web_timeout_message};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebFetchArgs {
@@ -30,11 +30,15 @@ impl PortableTool for WebFetch {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        let response = reqwest::Client::new()
+        let response = match WEB_CLIENT
             .get(&args.url)
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => return web_timeout_message(&err).ok_or(err),
+        };
         let status = response.status();
 
         if !status.is_success() {
@@ -47,7 +51,10 @@ impl PortableTool for WebFetch {
             .and_then(|value| value.to_str().ok())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let body = response.text().await?;
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(err) => return web_timeout_message(&err).ok_or(err),
+        };
 
         let content = if content_type.starts_with("text/plain") {
             body

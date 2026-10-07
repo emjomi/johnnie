@@ -3,7 +3,7 @@ pub mod spawn_agent;
 pub mod web_fetch;
 pub mod web_search;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::LazyLock, time::Duration};
 
 use rig::{DynModel, operation::Completion, tool::server::ToolServer};
 use schemars::JsonSchema;
@@ -11,6 +11,35 @@ use serde::Deserialize;
 
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const TOOL_OUTPUT_LIMIT: usize = 8_000;
+
+const WEB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The whole-request timeout, body read included.
+const WEB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a web tool answers a timed-out request with, `None` for every other
+/// error: a connect timeout is the only error that is a connect failure and a
+/// timeout at once.
+pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
+    match err {
+        err if err.is_connect() && err.is_timeout() => Some(format!(
+            "The page did not connect within {}s.",
+            WEB_CONNECT_TIMEOUT.as_secs()
+        )),
+        err if err.is_timeout() => Some(format!(
+            "The page did not answer within {}s.",
+            WEB_TIMEOUT.as_secs()
+        )),
+        _ => None,
+    }
+}
+
+pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(WEB_CONNECT_TIMEOUT)
+        .timeout(WEB_TIMEOUT)
+        .build()
+        .expect("`WEB_CLIENT` is built from statically valid settings")
+});
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

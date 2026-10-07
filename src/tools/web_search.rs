@@ -5,7 +5,7 @@ use reqwest::{
 };
 use rig::tool::PortableTool;
 
-use super::COMMON_USER_AGENT;
+use super::{COMMON_USER_AGENT, WEB_CLIENT, web_timeout_message};
 
 const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 
@@ -33,7 +33,7 @@ impl PortableTool for WebSearch {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        let response = reqwest::Client::new()
+        let response = match WEB_CLIENT
             .post(SEARCH_URL)
             .form(&[("q", args.query)])
             .header(USER_AGENT, COMMON_USER_AGENT)
@@ -45,7 +45,11 @@ impl PortableTool for WebSearch {
             .header(REFERER, "https://html.duckduckgo.com/")
             .header(ORIGIN, "https://html.duckduckgo.com")
             .send()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => return web_timeout_message(&err).ok_or(err),
+        };
 
         let status = response.status();
         if status == StatusCode::ACCEPTED {
@@ -57,7 +61,11 @@ impl PortableTool for WebSearch {
             return Ok(format!("Request failed: {status}"));
         }
 
-        let results = Document::from(response.text().await?)
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(err) => return web_timeout_message(&err).ok_or(err),
+        };
+        let results = Document::from(body)
             .select(".links_main")
             .iter()
             .enumerate()

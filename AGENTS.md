@@ -152,7 +152,16 @@ from its working directory (runit runs it in the repo root).
   `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md`, an empty
   report only logs a `warn!`. An unparsable or never-firing cron
   expression stops the daemon at startup, a failing run just logs.
-- `src/tools.rs` — shared `COMMON_USER_AGENT` for web tools, and the tool registry:
+- `src/tools.rs` — shared `COMMON_USER_AGENT` and `WEB_CLIENT` (one `reqwest::Client`
+  behind a `LazyLock`, built once with `WEB_TIMEOUT` (30s, body read included) and a
+  5s connect timeout, so a hung request — a dead proxy, an unresponsive host — can
+  never hold a session task, and so the sequential jobs scheduler, open forever; both
+  web tools report a timeout as an `Ok` message from the one `web_timeout_message()`
+  (a connect timeout is reqwest's only error that is a connect failure and a timeout
+  at once — `is_connect() && is_timeout()` — which also keeps a refused connection or
+  a DNS failure out of the timeout messages), like `run_bash` does with its own
+  timeout; the Telegram client
+  keeps its deliberate 30s `getUpdates` long-poll), and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
   (`ToolName::register(server, id, workspace, model, context_size, depth)` adds the
   concrete tool to a `ToolServer` — rig implements `Tool` for every `PortableTool`,
@@ -188,10 +197,12 @@ from its working directory (runit runs it in the repo root).
   channel only as the usual `ToolCall`/`ToolResult` envelope, its session runs in a
   separate task (aborted if the tool call is dropped mid-turn) so neither a panic
   nor a vanished caller can harm the daemon
-- `web_fetch` — fetch a URL; HTML is converted to markdown with `dom_query`;
-  a non-2xx response returns the status instead of the page
-- `web_search` — DuckDuckGo HTML endpoint, returns numbered results;
-  a non-2xx response returns the status
+- `web_fetch` — fetch a URL over the shared `WEB_CLIENT`; HTML is converted to markdown
+  with `dom_query`; a non-2xx response returns the status instead of the page, a
+  `WEB_TIMEOUT` expiry the timeout message
+- `web_search` — DuckDuckGo HTML endpoint over the shared `WEB_CLIENT`, returns numbered
+  results; a non-2xx response returns the status, a `WEB_TIMEOUT` expiry the timeout
+  message
 
 ## Conventions
 
