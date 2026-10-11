@@ -6,7 +6,10 @@ mod session;
 mod tools;
 
 use anyhow::Result;
+use reqwest_middleware::ClientBuilder;
+use reqwest_retry::{Jitter, RetryTransientMiddleware, policies::ExponentialBackoff};
 use rig::providers::openai::OpenAIConfig;
+use rig::rig_reqwest::ReqwestMiddlewareClient;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -16,6 +19,8 @@ use crate::{
     session::Session,
     tools::ToolName,
 };
+
+const HTTP_MAX_RETRIES: u32 = 3;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -36,9 +41,17 @@ async fn main() -> Result<()> {
         config.provider.model.name
     );
 
+    let http_client = ClientBuilder::new(reqwest::Client::new())
+        .with(RetryTransientMiddleware::new_with_policy(
+            ExponentialBackoff::builder()
+                .jitter(Jitter::Bounded)
+                .build_with_max_retries(HTTP_MAX_RETRIES),
+        ))
+        .build();
+
     let client = OpenAIConfig::new(config.provider.api_key)
         .with_base_url(config.provider.base_url)
-        .client();
+        .connect(ReqwestMiddlewareClient::from(http_client));
     // `chat` pins the Chat Completions wire the OpenAI-compatible endpoints
     // this runs against expect, whatever the dialect's default completion route
     let model = client.chat(config.provider.model.name).erase();

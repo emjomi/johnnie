@@ -63,7 +63,15 @@ from its working directory (runit runs it in the repo root).
   callers only stat it or pass it on, so non-UTF-8 is fine).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
   `johnnie::config_path()` (`provider`, `channels`, `preamble`, `jobs`).
-- `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it, then runs
+- `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it — on a
+  `reqwest-middleware` client with `reqwest-retry`'s `RetryTransientMiddleware` (bounded-jitter
+  exponential backoff, 3 retries), because rig never retries a completion itself: a transient
+  provider failure (a connect through a dead proxy, a 429, a 5xx before the stream starts) is
+  re-issued at the HTTP layer, and only a turn that fails through every attempt reaches the
+  session. The client carries no request timeout (a streamed turn may legitimately run for
+  minutes). The web tools' `WEB_CLIENT` and the Telegram channel keep their own,
+  deliberately retry-free error handling (see `src/tools.rs`, `src/channels/telegram.rs`).
+  It then runs
   the `jobs` scheduler and the enabled channels as tasks in one `JoinSet` (a channel whose
   `enabled` is false is not started at all), ending the daemon as soon as one task ends —
   dropping the set aborts the rest. Both channel modules loop a `Session` factory (one
