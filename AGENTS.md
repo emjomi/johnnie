@@ -94,6 +94,8 @@ from its working directory (runit runs it in the repo root).
   The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
+  A call whose arguments were not a JSON object is not run — rig answers the model with
+  invalid-arguments feedback — and the session shows its raw arguments.
   Every tool call is logged at `info` (session id + name + arguments).
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
@@ -105,7 +107,8 @@ from its working directory (runit runs it in the repo root).
   later call of the turn, and summarizes again once the compacted context passes the
   threshold. The summary request repeats the agent's preamble and tool definitions and
   continues the transcript the provider has just processed, so prompt caching prefills
-  the ask alone; the cut never orphans a tool result from its call. A failed summary is
+  the ask alone (rig folds the ask into the trailing user message, so the transcript's
+  own tokens stay a shared prefix); the cut never orphans a tool result from its call. A failed summary is
   logged and retried by the next call over the threshold. `Compaction` is the session's
   handle on the summary in force: the history a turn ends with (`Compacted::persisted`
   keeps what the summary does not cover), or, if the turn never reported a final

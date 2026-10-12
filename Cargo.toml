@@ -12,7 +12,7 @@ jiff = "0.2"
 reqwest = { version = "0.13", features = ["form", "json", "query"] }
 reqwest-middleware = "0.5"
 reqwest-retry = "0.9"
-rig = { version = "0.43.0", features = ["reqwest-middleware"] }
+rig = { version = "0.44.0", features = ["reqwest-middleware"] }
 schemars = "1.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,7 +24,7 @@ uuid = { version = "1", features = ["v4"] }
 croner = { version = "4.0.0", default-features = false, features = ["jiff", "serde"] }
 
 [dev-dependencies]
-rig = { version = "0.43.0", features = ["test-utils"] }
+rig = { version = "0.44.0", features = ["test-utils"] }
 
 [profile.release]
 codegen-units = 1

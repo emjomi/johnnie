@@ -117,12 +117,12 @@ impl Compaction {
     /// The history a turn that never reported a final response leaves behind: a
     /// summary made mid-turn is all of it that survives, `None` when it made none.
     pub fn stale_history(&self) -> Option<Vec<Message>> {
-        let compacted = self.take()?;
-        // the tokens were tallied for a call whose transcript the summary
-        // replaced: they no longer describe anything the model will see
-        lock(&self.0).tokens = None;
+        let mut state = lock(&self.0);
+        let compacted = state.compacted.take()?;
+        // the tallied tokens belonged to the transcript the summary replaced
+        state.tokens = None;
         info!("resuming from the summary an unfinished turn left");
-        Some(compacted.history(&[]))
+        Some(vec![summary_message(&compacted.summary)])
     }
 }
 
@@ -392,10 +392,10 @@ mod tests {
     }
 
     fn calls_of(message: &Message) -> Vec<String> {
-        let Message::Assistant { content, .. } = message else {
+        let Message::Assistant(turn) = message else {
             return Vec::new();
         };
-        content
+        turn.content
             .iter()
             .filter_map(|item| match item {
                 AssistantContent::ToolCall(call) => Some(call.id.to_string()),
@@ -434,12 +434,16 @@ mod tests {
         // the cut must not orphan a result from its call in the summary's own transcript either
         assert_canonical_transcript(summary);
         assert_eq!(summary.tools, call.tools);
-        // what the provider has already processed, then the ask: a provider with
-        // prompt caching then prefills the ask alone
+        // the processed transcript stays the shared cache prefix; rig folds the
+        // ask into the trailing user message, as its last block
         assert!(summary.chat_history.starts_with(&call.chat_history));
-        assert_eq!(
-            summary.chat_history.last(),
-            Some(&Message::user(SUMMARY_INSTRUCTION))
+        assert!(
+            matches!(
+                summary.chat_history.last(),
+                Some(Message::User { content })
+                    if content.last() == Some(&UserContent::text(SUMMARY_INSTRUCTION))
+            ),
+            "the summary request must end with the ask: {summary:?}"
         );
     }
 

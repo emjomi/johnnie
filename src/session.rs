@@ -7,7 +7,7 @@ use rig::{
     message::ToolResultContent,
     operation::Completion,
     prelude::*,
-    streaming::{Item, StreamEvent, StreamedUserContent},
+    streaming::{Item, StreamEvent},
     tool::server::ToolServer,
 };
 use tracing::{info, warn};
@@ -99,8 +99,6 @@ impl<C: Channel> Session<C> {
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {
-        // a turn that died without its final response left nothing but the summary
-        // it made, if any; it is what keeps the next turn in the window
         if let Some(history) = self.compaction.stale_history() {
             self.history = history;
         }
@@ -118,20 +116,21 @@ impl<C: Channel> Session<C> {
                     _ => {}
                 },
                 Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
-                    info!(
-                        "tool call {} {}",
-                        tool_call.function.name, tool_call.function.arguments
-                    );
+                    // a malformed call keeps its raw text; show it, not the part rig parsed
+                    let args = tool_call
+                        .function
+                        .invalid_arguments
+                        .clone()
+                        .unwrap_or_else(|| tool_call.function.arguments_value().to_string());
+                    info!("tool call {} {args}", tool_call.function.name);
                     self.channel
                         .send(Outgoing::ToolCall {
                             name: tool_call.function.name.to_string(),
-                            args: tool_call.function.arguments.to_string(),
+                            args,
                         })
                         .await?;
                 }
-                Ok(MultiTurnStreamItem::StreamUserItem(StreamedUserContent::ToolResult {
-                    tool_result,
-                })) => {
+                Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
                     let output = tool_result
                         .content
                         .iter()
@@ -145,7 +144,7 @@ impl<C: Channel> Session<C> {
                     self.channel.send(Outgoing::ToolResult(output)).await?;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    let run = response.messages.unwrap_or_default();
+                    let run = response.messages;
                     if let Some(compacted) = self.compaction.take() {
                         self.history = compacted.persisted(self.history.len(), run);
                     } else {
@@ -163,5 +162,91 @@ impl<C: Channel> Session<C> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+    use serde_json::json;
+
+    use super::*;
+    use crate::tools::ToolName;
+
+    /// A channel that delivers its prompt once and records everything sent to it.
+    #[derive(Default)]
+    struct Recorder {
+        prompt: Option<String>,
+        events: Vec<Outgoing>,
+    }
+
+    impl Channel for Recorder {
+        async fn recv(&mut self) -> Result<Option<String>> {
+            Ok(self.prompt.take())
+        }
+
+        async fn send(&mut self, event: Outgoing) -> Result<()> {
+            self.events.push(event);
+            Ok(())
+        }
+
+        async fn end_turn(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The tool runs as `spawn_agent` over its own `Oneshot`: the subagent
+    /// consumes the scripted turn between the call and the parent's answer.
+    #[tokio::test]
+    async fn a_tool_call_and_its_result_reach_the_channel() {
+        let model = MockCompletionModel::from_stream_turns(vec![
+            vec![
+                MockStreamEvent::tool_call(
+                    "c1",
+                    "spawn_agent",
+                    json!({"prompt": "sub", "tools": []}),
+                ),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("sub done"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("done"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ])
+        .erase();
+        let session = Session::new(
+            Some("tool-events-test".into()),
+            model,
+            10_000,
+            Recorder {
+                prompt: Some("go".into()),
+                ..Default::default()
+            },
+            "preamble",
+            [ToolName::SpawnAgent],
+            0,
+        )
+        .expect("a session from a mock model");
+
+        let channel = session.serve().await.expect("the turn settles");
+
+        let [
+            Outgoing::ToolCall { name, .. },
+            Outgoing::ToolResult(out),
+            Outgoing::Text(text),
+        ] = channel.events.as_slice()
+        else {
+            panic!(
+                "the turn must stream a call, its result and the answer: {:?}",
+                channel.events
+            );
+        };
+        assert_eq!(name, "spawn_agent");
+        assert!(out.contains("sub done"), "{out}");
+        assert_eq!(text, "done");
     }
 }
