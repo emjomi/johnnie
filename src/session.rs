@@ -10,7 +10,7 @@ use rig::{
     streaming::{Item, StreamEvent},
     tool::server::ToolServer,
 };
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -122,7 +122,6 @@ impl<C: Channel> Session<C> {
                         .invalid_arguments
                         .clone()
                         .unwrap_or_else(|| tool_call.function.arguments_value().to_string());
-                    info!("tool call {} {args}", tool_call.function.name);
                     self.channel
                         .send(Outgoing::ToolCall {
                             name: tool_call.function.name.to_string(),

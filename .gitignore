@@ -1,4 +1,5 @@
-/target
-.env
+target/
 supervise/
 *.log
+*.mitm
+.env

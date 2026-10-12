@@ -23,7 +23,7 @@ unparsable, or zero-`context_size` config stops the daemon:
 
 | Section | Fields | Purpose |
 |---|---|---|
-| `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint, key, and model; the context size is what compaction is timed off |
+| `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally the local `johnnie-mitmdump` logging proxy), key, and model; the context size is what compaction is timed off |
 | `channels.telegram` | `enabled`, `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
 | `channels.socket` | `enabled` | the Unix-socket channel `johnnie-cli` talks to |
 | `preamble` | | the agent's system prompt |
@@ -34,8 +34,10 @@ bot is not polled, the socket is not bound), so with both switched off the daemo
 runs only its `jobs`.
 
 `.env` in the repo root (gitignored, loaded via `dotenv`) keeps only environment
-variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`) and
-`HTTPS_PROXY` / `HTTP_PROXY`.
+variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`),
+`HTTPS_PROXY` / `HTTP_PROXY`, and `NO_PROXY` (`127.0.0.1,localhost` — without it
+the completion to the local `johnnie-mitmdump` would leave through the external
+proxy).
 
 The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
 starts the interactive session with that message already sent as its first turn.
@@ -46,7 +48,8 @@ used when `$XDG_RUNTIME_DIR` / `$XDG_STATE_HOME` / `$XDG_CONFIG_HOME` are
 unset, empty or relative (per the spec, only an absolute value counts as set).
 `johnnie-cli` does not read `.env` — it needs only `HOME` from the
 environment, so it works from any directory; the daemon keeps reading `.env`
-from its working directory (runit runs it in the repo root).
+via `dotenv`, which walks up from its working directory (runit runs it in
+`services/johnnie`, so it finds the `.env` in the repo root).
 
 ## Architecture
 
@@ -96,7 +99,8 @@ from its working directory (runit runs it in the repo root).
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
   A call whose arguments were not a JSON object is not run — rig answers the model with
   invalid-arguments feedback — and the session shows its raw arguments.
-  Every tool call is logged at `info` (session id + name + arguments).
+  Tool calls are not logged: the `johnnie-mitmdump` service (see Deployment) captures
+  every completion, so a call and its arguments are already in its flow dump.
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
 - `src/compaction.rs` — `Compactor`: an agent hook that, once the last model call
@@ -229,8 +233,18 @@ from its working directory (runit runs it in the repo root).
 
 ## Deployment
 
-- `deploy.sh` — builds in release mode, (re)points `~/.service/johnnie` at the
-  repo root, links `johnnie-cli` from `target/release` into `~/.local/bin`, and
-  restarts the service via `sv`.
-- `run` (repo root) — the runit run script; appends the daemon's output to
+- `deploy.sh` — builds in release mode, (re)points `~/.service/johnnie` at
+  `services/johnnie` and `~/.service/johnnie-mitmdump` at
+  `services/johnnie-mitmdump`, links `johnnie-cli` from `target/release` into
+  `~/.local/bin`, and restarts both services via `sv` (the proxy first — the
+  daemon's `provider.base_url` points at it).
+- `services/johnnie/run` — the daemon's runit run script; appends its output to
   `johnnie.log` beside it (gitignored, like `supervise/`).
+- `services/johnnie-mitmdump/run` — the flow-logging proxy: `mitmdump` in reverse
+  mode on `127.0.0.1:8889` only (`--listen-host`, so neither the model nor the
+  traffic mirror is reachable off this machine), forwarding to llama.cpp's
+  `127.0.0.1:8080` and recording every flow to `dump.mitm` beside it
+  (`-w +dump.mitm`; the dump accumulates unbounded on purpose, nothing rotates it);
+  its text log is `johnnie-mitmdump.log` beside it. Every daemon completion goes
+  through this proxy: while it is down every session and job fails its completions
+  (the retry middleware covers only a brief restart).
