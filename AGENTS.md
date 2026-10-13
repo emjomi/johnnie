@@ -42,7 +42,8 @@ proxy).
 The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
 starts the interactive session with that message already sent as its first turn.
 The socket is `/run/user/<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`),
-session workspaces live in `~/.local/state/johnnie/sessions/<id>`, and the
+session dirs live in `~/.local/state/johnnie/sessions/<id>` (a session's
+`run_bash` workspace is its `workspace/` subdir), and the
 config in `~/.config/johnnie/config.json` — all three are the XDG fallbacks,
 used when `$XDG_RUNTIME_DIR` / `$XDG_STATE_HOME` / `$XDG_CONFIG_HOME` are
 unset, empty or relative (per the spec, only an absolute value counts as set).
@@ -59,9 +60,11 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   paths both binaries resolve: `xdg_dir()` (an XDG basedir value counts as set
   only when absolute), `runtime_path()`
   (the XDG runtime dir: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` by default),
-  `socket_path()` (the socket inside it), `workspace_path(id)`
+  `socket_path()` (the socket inside it), `session_path(id)`
   (`johnnie/sessions/<id>` under `$XDG_STATE_HOME`, `~/.local/state` by
-  default — the single place workspace paths are built), `config_path()` (the
+  default — the daemon's dir for a session, holding a job's `runs/`) and
+  `workspace_path(id)` (the session's `workspace/` subdir — the single place
+  workspace paths are built, the only dir the sandbox writes), `config_path()` (the
   config file under the XDG config home) and `home()` (`$HOME` as bytes —
   callers only stat it or pass it on, so non-UTF-8 is fine).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
@@ -83,7 +86,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   under a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
-  and a workspace `~/.local/state/johnnie/sessions/<id>` (created on the first
+  and a workspace `~/.local/state/johnnie/sessions/<id>/workspace` (created on the first
   `run_bash` call, where `run_bash` runs, shared by the session's subagents).
   The dir outlives the session — nothing deletes it (the very reason workspaces
   live under the XDG state home rather than in `/tmp`).
@@ -164,7 +167,9 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   runs in order — nothing overlaps or is skipped. Each
   run is a fresh `Session` over `Oneshot` (depth `0`, the config `preamble`,
   `id` = the job's name); its report is saved to
-  `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md`, an empty
+  `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md` — in the
+  session dir, outside the job's writable workspace, so a run cannot rewrite
+  its own history — an empty
   report only logs a `warn!`. An unparsable or never-firing cron
   expression stops the daemon at startup, a failing run just logs.
 - `src/tools.rs` — shared `COMMON_USER_AGENT` and `WEB_CLIENT` (one `reqwest::Client`
@@ -192,7 +197,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
   read-only, the only writable place is the session's workspace
-  (`~/.local/state/johnnie/sessions/<id>`, bind-mounted into the sandbox as
+  (`~/.local/state/johnnie/sessions/<id>/workspace`, bind-mounted into the sandbox as
   `/tmp`, which is also the cwd; persists across the whole session and is
   shared with its subagents, see `src/session.rs`), no network,
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns

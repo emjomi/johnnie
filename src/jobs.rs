@@ -6,7 +6,7 @@ use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use johnnie::workspace_path;
+use johnnie::session_path;
 
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
 
@@ -65,7 +65,7 @@ pub async fn serve(
 }
 
 /// One job run: a fresh headless session over `Oneshot` in the job's own
-/// workspace, its report saved under `runs/`.
+/// workspace, its report saved in the session dir's `runs/`.
 async fn run(
     job: &Job,
     model: &DynModel<Completion>,
@@ -89,9 +89,8 @@ async fn run(
         warn!("job {} ended without a report: nothing saved", job.name);
         return Ok(());
     }
-    // a job can fire before any session ran a tool, so the workspace chain
-    // may still be missing
-    let runs = workspace_path(&job.name)?.join("runs");
+    // outside the sandbox's writable workspace, so a run cannot rewrite its history
+    let runs = session_path(&job.name)?.join("runs");
     tokio::fs::create_dir_all(&runs)
         .await
         .with_context(|| format!("failed to create {}", runs.display()))?;
