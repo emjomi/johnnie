@@ -9,7 +9,7 @@ The `johnnie-cli` binary is a client that talks to the daemon through that socke
 
 ## Commands
 
-- `cargo run` — start the daemon (requires `config.json`; `bwrap` must be installed for `run_bash`)
+- `cargo run` — start the daemon (requires `config.toml`; `bwrap` must be installed for `run_bash`)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
 - `cargo test` — in-module unit tests (`src/compaction.rs` drives rig's
@@ -17,17 +17,17 @@ The `johnnie-cli` binary is a client that talks to the daemon through that socke
 
 ## Configuration
 
-`config.json` lives in `$XDG_CONFIG_HOME/johnnie` (fallback `~/.config/johnnie`;
+`config.toml` lives in `$XDG_CONFIG_HOME/johnnie` (fallback `~/.config/johnnie`;
 every section and field is listed below), read once at startup — a missing,
 unparsable, or zero-`context_size` config stops the daemon:
 
 | Section | Fields | Purpose |
 |---|---|---|
+| `preamble` | | the agent's system prompt |
 | `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally the local `johnnie-mitmdump` logging proxy), key, and model; the context size is what compaction is timed off |
 | `channels.telegram` | `enabled`, `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
 | `channels.socket` | `enabled` | the Unix-socket channel `johnnie-cli` talks to |
-| `preamble` | | the agent's system prompt |
-| `jobs` | `name`, `cron`, `prompt`, `tools` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the workspace dir), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), the non-empty prompt of each run, and its toolset |
+| `jobs` | `name`, `cron`, `tools`, `prompt` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the workspace dir), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), its toolset, and the non-empty prompt of each run |
 
 `enabled` is required of every channel: one switched off is never started (the
 bot is not polled, the socket is not bound), so with both switched off the daemon
@@ -44,7 +44,7 @@ starts the interactive session with that message already sent as its first turn.
 The socket is `/run/user/<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`),
 session dirs live in `~/.local/state/johnnie/sessions/<id>` (a session's
 `run_bash` workspace is its `workspace/` subdir), and the
-config in `~/.config/johnnie/config.json` — all three are the XDG fallbacks,
+config in `~/.config/johnnie/config.toml` — all three are the XDG fallbacks,
 used when `$XDG_RUNTIME_DIR` / `$XDG_STATE_HOME` / `$XDG_CONFIG_HOME` are
 unset, empty or relative (per the spec, only an absolute value counts as set).
 `johnnie-cli` does not read `.env` — it needs only `HOME` from the
@@ -68,7 +68,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   config file under the XDG config home) and `home()` (`$HOME` as bytes —
   callers only stat it or pass it on, so non-UTF-8 is fine).
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
-  `johnnie::config_path()` (`provider`, `channels`, `preamble`, `jobs`).
+  `johnnie::config_path()` (`preamble`, `provider`, `channels`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it — on a
   `reqwest-middleware` client with `reqwest-retry`'s `RetryTransientMiddleware` (bounded-jitter
   exponential backoff, 3 retries), because rig never retries a completion itself: a transient

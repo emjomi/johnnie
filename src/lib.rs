@@ -86,14 +86,14 @@ pub fn workspace_path(id: &str) -> io::Result<PathBuf> {
     Ok(session_path(id)?.join("workspace"))
 }
 
-/// The daemon's config: `johnnie/config.json` under `$XDG_CONFIG_HOME`
+/// The daemon's config: `johnnie/config.toml` under `$XDG_CONFIG_HOME`
 /// (else `$HOME/.config`) — config is what the config home is for.
 pub fn config_path() -> io::Result<PathBuf> {
     let config = match xdg_dir(env::var_os("XDG_CONFIG_HOME")) {
         Some(config) => config,
         None => PathBuf::from(home()?).join(".config"),
     };
-    Ok(config.join("johnnie").join("config.json"))
+    Ok(config.join("johnnie").join("config.toml"))
 }
 
 #[cfg(test)]

@@ -48,16 +48,16 @@ pub struct Channels {
 pub struct Job {
     pub name: String,
     pub cron: Cron,
-    pub prompt: String,
     pub tools: Vec<ToolName>,
+    pub prompt: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub preamble: String,
     pub provider: Provider,
     pub channels: Channels,
-    pub preamble: String,
     pub jobs: Vec<Job>,
 }
 
@@ -66,8 +66,8 @@ impl Config {
         let path = config_path()?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let config: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let config: Self =
+            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
         config
             .validate()
             .with_context(|| format!("invalid config {}", path.display()))?;
@@ -109,40 +109,60 @@ mod tests {
     use super::*;
 
     fn config(jobs: &str) -> Config {
-        serde_json::from_str(&format!(
-            r#"{{
-                "provider": {{
-                    "base_url": "u", "api_key": "k",
-                    "model": {{ "name": "m", "context_size": 1 }}
-                }},
-                "channels": {{
-                    "telegram": {{ "enabled": true, "token": "t", "user_id": 0 }},
-                    "socket": {{ "enabled": true }}
-                }},
-                "preamble": "",
-                "jobs": {jobs}
-            }}"#
+        toml::from_str(&format!(
+            r#"preamble = ""
+
+[provider]
+base_url = "u"
+api_key = "k"
+
+[provider.model]
+name = "m"
+context_size = 1
+
+[channels.telegram]
+enabled = true
+token = "t"
+user_id = 0
+
+[channels.socket]
+enabled = true
+
+{jobs}
+"#
         ))
         .unwrap()
     }
 
+    fn job(name: &str, cron: &str, prompt: &str) -> String {
+        format!(
+            r#"[[jobs]]
+name = "{name}"
+cron = "{cron}"
+tools = []
+prompt = "{prompt}"
+"#
+        )
+    }
+
     #[test]
     fn a_duplicate_job_name_is_a_config_error() {
-        let jobs = r#"[
-            { "name": "j", "cron": "* * * * *", "prompt": "test", "tools": [] },
-            { "name": "j", "cron": "0 * * * *", "prompt": "test", "tools": [] }
-        ]"#;
-        let message = config(jobs).validate().unwrap_err().to_string();
+        let jobs = format!(
+            "{}{}",
+            job("j", "* * * * *", "test"),
+            job("j", "0 * * * *", "test")
+        );
+        let message = config(&jobs).validate().unwrap_err().to_string();
         assert!(message.contains("duplicate"), "{message}");
     }
 
     #[test]
     fn a_job_name_must_be_a_slug() {
         for name in ["My Job", "a/b", ""] {
-            let jobs = format!(
-                r#"[{{ "name": "{name}", "cron": "* * * * *", "prompt": "test", "tools": [] }}]"#
-            );
-            let message = config(&jobs).validate().unwrap_err().to_string();
+            let message = config(&job(name, "* * * * *", "test"))
+                .validate()
+                .unwrap_err()
+                .to_string();
             assert!(message.contains("slug"), "{name}: {message}");
         }
     }
@@ -150,36 +170,43 @@ mod tests {
     #[test]
     fn an_empty_job_prompt_is_a_config_error() {
         for prompt in ["", "   "] {
-            let jobs = format!(
-                r#"[{{ "name": "j", "cron": "* * * * *", "prompt": "{prompt}", "tools": [] }}]"#
-            );
-            let message = config(&jobs).validate().unwrap_err().to_string();
+            let message = config(&job("j", "* * * * *", prompt))
+                .validate()
+                .unwrap_err()
+                .to_string();
             assert!(message.contains("non-empty prompt"), "{prompt}: {message}");
         }
     }
 
     #[test]
     fn distinct_slug_names_are_accepted() {
-        let jobs = r#"[
-            { "name": "a-b", "cron": "* * * * *", "prompt": "test", "tools": [] },
-            { "name": "c_d1", "cron": "0 * * * *", "prompt": "test", "tools": [] }
-        ]"#;
-        config(jobs).validate().unwrap();
+        let jobs = format!(
+            "{}{}",
+            job("a-b", "* * * * *", "test"),
+            job("c_d1", "0 * * * *", "test")
+        );
+        config(&jobs).validate().unwrap();
     }
 
     #[test]
     fn an_unparsable_cron_is_a_config_error() {
-        let raw = r#"{ "name": "j", "cron": "not a cron", "prompt": "test", "tools": [] }"#;
+        let raw = r#"name = "j"
+cron = "not a cron"
+tools = []
+prompt = "test""#;
         assert!(
-            serde_json::from_str::<Job>(raw).is_err(),
+            toml::from_str::<Job>(raw).is_err(),
             "the unparsable cron must not deserialize"
         );
     }
 
     #[test]
     fn a_cron_deserializes_into_its_schedule() {
-        let raw = r#"{ "name": "j", "cron": "*/5 * * * *", "prompt": "test", "tools": [] }"#;
-        let job: Job = serde_json::from_str(raw).unwrap();
+        let raw = r#"name = "j"
+cron = "*/5 * * * *"
+tools = []
+prompt = "test""#;
+        let job: Job = toml::from_str(raw).unwrap();
         assert_eq!(job.cron.to_string(), "*/5 * * * *");
     }
 }
