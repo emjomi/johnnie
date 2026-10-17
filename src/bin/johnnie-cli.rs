@@ -42,7 +42,7 @@ impl Renderer {
                 self.close_reasoning();
                 print!("{chunk}");
             }
-            Outgoing::ToolCall { name, args } => {
+            Outgoing::ToolCall { name, args, .. } => {
                 self.close_reasoning();
                 println!(
                     "{}{name} {args}{}\n",
@@ -50,7 +50,7 @@ impl Renderer {
                     self.paint(RESET)
                 );
             }
-            Outgoing::ToolResult(output) => {
+            Outgoing::ToolResult { output, .. } => {
                 println!("{}{output}{}\n", self.paint(TOOL_RESULT), self.paint(RESET));
             }
             Outgoing::Compacting(summary) => {

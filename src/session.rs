@@ -124,6 +124,7 @@ impl<C: Channel> Session<C> {
                         .unwrap_or_else(|| tool_call.function.arguments_value().to_string());
                     self.channel
                         .send(Outgoing::ToolCall {
+                            id: tool_call.id.to_string(),
                             name: tool_call.function.name.to_string(),
                             args,
                         })
@@ -140,7 +141,12 @@ impl<C: Channel> Session<C> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    self.channel.send(Outgoing::ToolResult(output)).await?;
+                    self.channel
+                        .send(Outgoing::ToolResult {
+                            id: tool_result.call.to_string(),
+                            output,
+                        })
+                        .await?;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
                     let run = response.messages;
@@ -234,8 +240,11 @@ mod tests {
         let channel = session.serve().await.expect("the turn settles");
 
         let [
-            Outgoing::ToolCall { name, .. },
-            Outgoing::ToolResult(out),
+            Outgoing::ToolCall { id, name, .. },
+            Outgoing::ToolResult {
+                id: result_id,
+                output,
+            },
             Outgoing::Text(text),
         ] = channel.events.as_slice()
         else {
@@ -245,7 +254,8 @@ mod tests {
             );
         };
         assert_eq!(name, "spawn_agent");
-        assert!(out.contains("sub done"), "{out}");
+        assert_eq!(result_id, id, "the result answers its own call");
+        assert!(output.contains("sub done"), "{output}");
         assert_eq!(text, "done");
     }
 }

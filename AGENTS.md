@@ -145,21 +145,36 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   user id): long-polls `getUpdates`, accepts
   private messages from that user only, and offers `/new` in the command menu
   (`setMyCommands`). `/new` — recognized by its `bot_command` entity, `@botname`
-  suffix and arguments allowed — acks and hangs the channel up (`recv` returns
-  `None`). `serve` — the twin of `socket::serve` — runs a fresh
+  suffix and arguments allowed — acks (behind anything a failed flush has
+  deferred) and hangs the channel up (`recv` returns `None`). `serve` — the
+  twin of `socket::serve` — runs a fresh
   session over the channel `Session::serve` handed back (keeping the update
   offset, with a fresh workspace id); a failed session ends `serve` with `Err` (a supervisor restart
   rebuilds the channel); a `/new` sent mid-turn lands after the turn ends.
   Streams progress as
-  `sendRichMessageDraft` (throttled to 1/s), sends the final message via
-  `sendRichMessage`. Consecutive text/reasoning chunks are merged; tool calls and
-  results render as `<details>` blocks (an in-flight tool call is a bare summary
-  line; the server rejects an empty `<details>`); a compaction is a closed
-  `<details>` titled `Compacting` with the summary as its body. The draft is a preview capped
-  at 32768 chars (the Bot API rich message limit); a longer turn is delivered
-  losslessly by `end_turn` as several consecutive `sendRichMessage` messages,
-  split at block boundaries (a block that alone exceeds the limit is also split
-  at line breaks).
+  `sendRichMessageDraft` (throttled to 1/s) and delivers each assembled message
+  with `sendRichMessage` as soon as it is complete — mid-turn as well as, for the
+  one still under assembly, at `end_turn`. Consecutive text/reasoning chunks are
+  merged; tool calls and results render as `<details>` blocks (an in-flight tool
+  call is a bare summary line; the server rejects an empty `<details>`); a
+  compaction is a closed `<details>` titled `Compacting` with the summary as its
+  body. A part opens a new message when it is a `Text` part (an answer must not
+  be buried under the activity that led up to it) or when the message under
+  assembly has grown past the 32768-char rich message limit; the cut waits while
+  a tool call is still awaiting its result, and a part that renders to nothing
+  opens nothing. The draft previews the message under assembly (a part overflowing
+  the limit is truncated with an ellipsis); a flush that delivered clears the
+  draft previewing its messages and rotates `draft_id`, so the next message
+  animates under a fresh one. A turn's cut is lossless: its messages are its blocks in order (a block
+  that alone exceeds the limit is also split at line breaks); a delivery that
+  that fails partway stops there, and its undelivered messages go to `deferred` for
+  the next flush to retry ahead of anything newer only when the failure is
+  retryable
+  (`is_retryable`: a transport failure, a 5xx or a 429/409 — every other 4xx
+  and an `ok: false` on a 2xx repeat) — a transient API blip then defers a turn
+  rather than silently losing part of it — while a failure the API will repeat
+  drops that one message alone and still delivers the rest of the run, so one
+  message the API will never take cannot jam the channel behind it forever.
   Note: `sendRichMessage*` are Rich Messages, standard since Bot API 10.1.
 - `src/jobs.rs` — the scheduler for the config's `jobs`: one sequential loop (the
   `cron` and time-zone math is `croner`, local time) that always runs the job

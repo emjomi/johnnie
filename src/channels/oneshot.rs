@@ -31,7 +31,7 @@ impl Channel for Oneshot {
     async fn send(&mut self, event: Outgoing) -> Result<()> {
         match event {
             Outgoing::Text(text) => self.report.push_str(&text),
-            Outgoing::ToolCall { .. } | Outgoing::ToolResult(_) => self.report.clear(),
+            Outgoing::ToolCall { .. } | Outgoing::ToolResult { .. } => self.report.clear(),
             Outgoing::Reasoning(_) | Outgoing::Compacting(_) => {}
         }
         Ok(())
@@ -62,13 +62,17 @@ mod tests {
             .unwrap();
         channel
             .send(Outgoing::ToolCall {
+                id: "c1".into(),
                 name: "x".into(),
                 args: "{}".into(),
             })
             .await
             .unwrap();
         channel
-            .send(Outgoing::ToolResult("out".into()))
+            .send(Outgoing::ToolResult {
+                id: "c1".into(),
+                output: "out".into(),
+            })
             .await
             .unwrap();
         channel.send(Outgoing::Text("final ".into())).await.unwrap();

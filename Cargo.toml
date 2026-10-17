@@ -25,6 +25,7 @@ croner = { version = "4.0.0", default-features = false, features = ["jiff", "ser
 
 [dev-dependencies]
 rig = { version = "0.44.0", features = ["test-utils"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 codegen-units = 1

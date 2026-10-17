@@ -12,8 +12,17 @@ use serde::{Deserialize, Serialize};
 pub enum Outgoing {
     Reasoning(String),
     Text(String),
-    ToolCall { name: String, args: String },
-    ToolResult(String),
+    ToolCall {
+        /// The call's id: its [`Outgoing::ToolResult`] carries the same one.
+        id: String,
+        name: String,
+        args: String,
+    },
+    ToolResult {
+        /// The id of the [`Outgoing::ToolCall`] this is the result of.
+        id: String,
+        output: String,
+    },
     Compacting(String),
 }
 
@@ -114,10 +123,14 @@ mod tests {
             Outgoing::Reasoning("think".into()),
             Outgoing::Text("hello\nworld".into()),
             Outgoing::ToolCall {
+                id: "c1".into(),
                 name: "run_bash".into(),
                 args: r#"{"command": "ls"}"#.into(),
             },
-            Outgoing::ToolResult("line\n".into()),
+            Outgoing::ToolResult {
+                id: "c1".into(),
+                output: "line\n".into(),
+            },
             Outgoing::Compacting("did\nthings".into()),
         ];
         for event in events {
