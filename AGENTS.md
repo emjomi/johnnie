@@ -198,14 +198,15 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   timeout; the Telegram client
   keeps its deliberate 30s `getUpdates` long-poll), and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
-  (`ToolName::register(server, id, workspace, model, context_size, depth)` adds the
-  concrete tool to a `ToolServer` — rig implements `Tool` for every `PortableTool`,
-  so no erasing wrapper is needed; `run_bash` gets the session's workspace path,
-  `spawn_agent` the model and the inherited id). A session's `ToolServer` is assembled
+  (`ToolName::register(server, facts)` adds the concrete tool to a `ToolServer`, baking
+  in the session's `SessionFacts` (id, workspace, model, context size, depth and whole
+  toolset) wherever a tool needs it — rig implements `Tool` for every `PortableTool`,
+  so no erasing wrapper is needed). A session's `ToolServer` is assembled
   dynamically from the names it was given.
-- `src/tools/*.rs` — one file per tool. Each tool is a unit struct implementing
-  `rig::tool::PortableTool` (`run_bash` alone holds state: its session's
-  workspace dir); the `Args` struct derives `Deserialize` +
+- `src/tools/*.rs` — one file per tool. Each tool implements
+  `rig::tool::PortableTool`: the web tools are unit structs, `run_bash` holds
+  its session's workspace dir and `spawn_agent` its session's `SessionFacts`;
+  the `Args` struct derives `Deserialize` +
   `schemars::JsonSchema`, and field doc comments become the schema descriptions.
 
 ### Tools
@@ -225,7 +226,10 @@ via `dotenv`, which walks up from its working directory (runit runs it in
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
   and compaction, inheriting the parent's id and `run_bash` workspace) served over `Oneshot`, and returns its final
   report as the tool result; the caller names the subagent's tools
-  (`tools: [ToolName]` is required, `[]` for a tool-less agent); an empty (or
+  (`tools: [ToolName]` is required, `[]` for a tool-less agent) only from its own
+  toolset — the tool's generated schema narrows the `tools` enum to the caller's
+  tools, and a call naming any other tool is refused as a tool error without
+  starting a subagent (so no session grows its toolset through delegation); an empty (or
   whitespace-only) prompt is refused as a tool error without starting a
   subagent, and so is any call from a session already `MAX_SUBAGENT_DEPTH` (3)
   generations deep; the subagent's own events reach the parent

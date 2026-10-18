@@ -3,11 +3,15 @@ pub mod spawn_agent;
 pub mod web_fetch;
 pub mod web_search;
 
-use std::{path::PathBuf, sync::LazyLock, time::Duration};
+use std::{path::Path, sync::LazyLock, time::Duration};
 
-use rig::{DynModel, operation::Completion, tool::server::ToolServer};
+use rig::{
+    DynModel,
+    operation::Completion,
+    tool::{PortableTool, server::ToolServer},
+};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const TOOL_OUTPUT_LIMIT: usize = 8_000;
@@ -33,6 +37,17 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
     }
 }
 
+/// The session's facts `ToolName::register` bakes into the tools that need them.
+pub struct SessionFacts<'a> {
+    pub id: &'a str,
+    pub workspace: &'a Path,
+    pub model: &'a DynModel<Completion>,
+    pub context_size: u64,
+    pub depth: usize,
+    /// the session's whole toolset: a tool may never act beyond it
+    pub toolset: &'a [ToolName],
+}
+
 pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(WEB_CONNECT_TIMEOUT)
@@ -41,7 +56,7 @@ pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("`WEB_CLIENT` is built from statically valid settings")
 });
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 pub enum ToolName {
@@ -59,26 +74,29 @@ impl ToolName {
         Self::SpawnAgent,
     ];
 
-    /// Builds the tool and adds it to `server`, capturing the session's id,
-    /// workspace, model and generation into the tools that need them.
-    pub fn register(
-        self,
-        server: ToolServer,
-        id: &str,
-        workspace: PathBuf,
-        model: &DynModel<Completion>,
-        context_size: u64,
-        depth: usize,
-    ) -> ToolServer {
+    /// The wire name of the tool this name builds.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::RunBash => server.tool(run_bash::RunBash::new(workspace)),
+            Self::RunBash => run_bash::RunBash::NAME,
+            Self::WebFetch => web_fetch::WebFetch::NAME,
+            Self::WebSearch => web_search::WebSearch::NAME,
+            Self::SpawnAgent => spawn_agent::SpawnAgent::NAME,
+        }
+    }
+
+    /// Builds the tool and adds it to `server`, baking the `facts` into
+    /// the tools that need them.
+    pub fn register(self, server: ToolServer, facts: &SessionFacts) -> ToolServer {
+        match self {
+            Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace.to_path_buf())),
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),
             Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
-                model.clone(),
-                context_size,
-                id.to_string(),
-                depth,
+                facts.model.clone(),
+                facts.context_size,
+                facts.id.to_string(),
+                facts.depth,
+                facts.toolset.to_vec(),
             )),
         }
     }
@@ -114,15 +132,17 @@ mod tests {
     async fn args_failing_the_schema_are_refused_as_invalid() {
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
+        let workspace = std::env::temp_dir();
+        let facts = super::SessionFacts {
+            id: "test",
+            workspace: &workspace,
+            model: &model,
+            context_size: 10_000,
+            depth: 0,
+            toolset: &ToolName::ALL,
+        };
         let handle = ToolName::SpawnAgent
-            .register(
-                ToolServer::new(),
-                "test",
-                std::env::temp_dir(),
-                &model,
-                10_000,
-                0,
-            )
+            .register(ToolServer::new(), &facts)
             .run();
         // `prompt` is missing: rig fails the schema before the tool ever runs
         let result = handle

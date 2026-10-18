@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     channels::Channel,
     compaction::{Compaction, Compactor},
-    tools::ToolName,
+    tools::{SessionFacts, ToolName},
 };
 
 const MAX_TURNS: usize = 1000;
@@ -52,10 +52,19 @@ impl<C: Channel> Session<C> {
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
+        let tools: Vec<ToolName> = tools.into_iter().collect();
+        let facts = SessionFacts {
+            id: &id,
+            workspace: &workspace,
+            model: &model,
+            context_size,
+            depth,
+            toolset: &tools,
+        };
         let tool_handle = tools
-            .into_iter()
-            .fold(ToolServer::new(), |server, name| {
-                name.register(server, &id, workspace.clone(), &model, context_size, depth)
+            .iter()
+            .fold(ToolServer::new(), |server, &name| {
+                name.register(server, &facts)
             })
             .run();
         let compactor = Compactor::new(

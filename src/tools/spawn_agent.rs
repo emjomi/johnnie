@@ -30,15 +30,24 @@ pub struct SpawnAgent {
     context_size: u64,
     id: String,
     depth: usize,
+    /// The caller's toolset: a subagent may only be given a subset of it.
+    toolset: Vec<ToolName>,
 }
 
 impl SpawnAgent {
-    pub fn new(model: DynModel<Completion>, context_size: u64, id: String, depth: usize) -> Self {
+    pub fn new(
+        model: DynModel<Completion>,
+        context_size: u64,
+        id: String,
+        depth: usize,
+        toolset: Vec<ToolName>,
+    ) -> Self {
         Self {
             model,
             context_size,
             id,
             depth,
+            toolset,
         }
     }
 }
@@ -61,13 +70,41 @@ impl PortableTool for SpawnAgent {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(SpawnAgentArgs)).expect("invalid schema")
+        let mut schema =
+            serde_json::to_value(schemars::schema_for!(SpawnAgentArgs)).expect("invalid schema");
+        // the model sees only its own tools to delegate, never the whole registry
+        let items = schema["properties"]["tools"]["items"]
+            .as_object_mut()
+            .expect("schemars inlines the `ToolName` enum into `tools.items`");
+        items.insert(
+            "enum".to_string(),
+            serde_json::to_value(&self.toolset).expect("`ToolName` always serializes"),
+        );
+        schema
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         if self.depth >= MAX_SUBAGENT_DEPTH {
             return Err(ToolExecutionError::refused(format!(
                 "The maximum subagent depth ({MAX_SUBAGENT_DEPTH}) is reached. Do this work yourself."
+            )));
+        }
+        let refused: Vec<&str> = args
+            .tools
+            .iter()
+            .filter(|t| !self.toolset.contains(t))
+            .map(|t| t.as_str())
+            .collect();
+        if !refused.is_empty() {
+            let yours = self
+                .toolset
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ToolExecutionError::refused(format!(
+                "You cannot delegate {}: a subagent can only be given your own tools ({yours}).",
+                refused.join(", ")
             )));
         }
         if args.prompt.trim().is_empty() {
@@ -120,22 +157,31 @@ mod tests {
 
     use super::*;
 
-    fn spawn_agent(turns: Vec<Vec<MockStreamEvent>>) -> SpawnAgent {
+    fn subagent(
+        turns: Vec<Vec<MockStreamEvent>>,
+        toolset: Vec<ToolName>,
+        depth: usize,
+    ) -> SpawnAgent {
         SpawnAgent::new(
             MockCompletionModel::from_stream_turns(turns).erase(),
             10_000,
             "test".into(),
-            0,
+            depth,
+            toolset,
         )
     }
 
     #[tokio::test]
     async fn returns_the_subagents_final_report() {
-        let agent = spawn_agent(vec![vec![
-            MockStreamEvent::text("working"),
-            MockStreamEvent::text(" done"),
-            MockStreamEvent::final_response_with_default_usage(),
-        ]]);
+        let agent = subagent(
+            vec![vec![
+                MockStreamEvent::text("working"),
+                MockStreamEvent::text(" done"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]],
+            ToolName::ALL.to_vec(),
+            0,
+        );
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: Vec::new(),
@@ -145,7 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_prompt_is_refused_without_a_subagent() {
-        let agent = spawn_agent(Vec::new());
+        let agent = subagent(Vec::new(), ToolName::ALL.to_vec(), 0);
         let args = SpawnAgentArgs {
             prompt: " \n ".into(),
             tools: Vec::new(),
@@ -160,12 +206,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_subagent_at_the_maximum_depth_is_not_spawned() {
-        let agent = SpawnAgent::new(
-            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase(),
-            10_000,
-            "test".into(),
-            MAX_SUBAGENT_DEPTH,
-        );
+        let agent = subagent(Vec::new(), ToolName::ALL.to_vec(), MAX_SUBAGENT_DEPTH);
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: Vec::new(),
@@ -179,10 +220,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tool_the_parent_lacks_is_refused_without_a_subagent() {
+        let agent = SpawnAgent::new(
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase(),
+            10_000,
+            "test".into(),
+            0,
+            vec![ToolName::WebSearch],
+        );
+        let args = SpawnAgentArgs {
+            prompt: "do the thing".into(),
+            tools: vec![ToolName::RunBash],
+        };
+        let err = agent.call(args).await.unwrap_err();
+        assert!(
+            err.is_refusal(),
+            "an intentional decline is a refusal: {err}"
+        );
+        let err = err.to_string();
+        assert!(
+            err.contains("run_bash"),
+            "the refusal names what it refused: {err}"
+        );
+        assert!(
+            err.contains("web_search"),
+            "the refusal names what is allowed: {err}"
+        );
+    }
+
+    #[test]
+    fn the_tools_parameter_offers_only_the_parents_own_tools() {
+        let agent = subagent(
+            Vec::new(),
+            vec![ToolName::WebSearch, ToolName::SpawnAgent],
+            0,
+        );
+        let schema = agent.parameters();
+        assert_eq!(
+            schema["properties"]["tools"]["items"]["enum"],
+            serde_json::json!(["web_search", "spawn_agent"]),
+            "{schema}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_silent_subagent_reports_nothing() {
-        let agent = spawn_agent(vec![vec![
-            MockStreamEvent::final_response_with_default_usage(),
-        ]]);
+        let agent = subagent(
+            vec![vec![MockStreamEvent::final_response_with_default_usage()]],
+            ToolName::ALL.to_vec(),
+            0,
+        );
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: Vec::new(),
