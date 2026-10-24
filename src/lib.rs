@@ -69,9 +69,9 @@ pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_path()?.join("johnnie.sock"))
 }
 
-/// The dir of a session id: `johnnie/sessions/<id>` under `$XDG_STATE_HOME`
-/// (else `$HOME/.local/state`) — it outlives a `/tmp` sweep. Daemon-owned;
-/// the agent writes only inside its [`workspace_path`] subdir.
+/// The `johnnie/sessions/<id>` dir under `$XDG_STATE_HOME` (else
+/// `$HOME/.local/state`) — it outlives a `/tmp` sweep. Daemon-owned; the
+/// agent writes only inside its [`workspace_path`] subdir.
 pub fn session_path(id: &str) -> io::Result<PathBuf> {
     let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
         Some(state) => state,
@@ -80,8 +80,8 @@ pub fn session_path(id: &str) -> io::Result<PathBuf> {
     Ok(state.join("johnnie").join("sessions").join(id))
 }
 
-/// The workspace dir of a session id: the `workspace/` subdir of
-/// [`session_path`] — the one dir the session's `run_bash` sandbox writes.
+/// The `workspace/` subdir of [`session_path`] — the one dir the session's
+/// `run_bash` sandbox writes.
 pub fn workspace_path(id: &str) -> io::Result<PathBuf> {
     Ok(session_path(id)?.join("workspace"))
 }

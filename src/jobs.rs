@@ -6,7 +6,7 @@ use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use johnnie::session_path;
+use johnnie::{session_path, workspace_path};
 
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
 
@@ -65,20 +65,22 @@ pub async fn serve(
 }
 
 /// One job run: a fresh headless session over `Oneshot` in the job's own
-/// workspace, its report saved in the session dir's `runs/`.
+/// workspace, its report saved beside it in the job dir's `runs/`.
+/// The `job run` span names the job, so its logs below never repeat it.
+#[tracing::instrument(name = "job run", skip_all, fields(job = %job.name))]
 async fn run(
     job: &Job,
     model: &DynModel<Completion>,
     context_size: u64,
     preamble: &str,
 ) -> Result<()> {
-    info!("job {} starting", job.name);
+    info!("starting");
     let session = Session::new(
-        Some(job.name.clone()),
-        model.clone(),
-        context_size,
         Oneshot::new(job.prompt.clone()),
         preamble,
+        model.clone(),
+        context_size,
+        Some(workspace_path(&job.name)?),
         job.tools.clone(),
         0,
     )?;
@@ -86,7 +88,7 @@ async fn run(
 
     let report = channel.report.trim();
     if report.is_empty() {
-        warn!("job {} ended without a report: nothing saved", job.name);
+        warn!("ended without a report: nothing saved");
         return Ok(());
     }
     // outside the sandbox's writable workspace, so a run cannot rewrite its history
@@ -98,8 +100,8 @@ async fn run(
     let path = runs.join(format!("{stamp}.md"));
     tokio::fs::write(&path, format!("{report}\n"))
         .await
-        .with_context(|| format!("failed to save the report of job {}", job.name))?;
-    info!("job {} report saved to {}", job.name, path.display());
+        .with_context(|| format!("failed to save the report to {}", path.display()))?;
+    info!("report saved to {}", path.display());
     Ok(())
 }
 

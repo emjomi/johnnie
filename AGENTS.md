@@ -62,7 +62,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   (the XDG runtime dir: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` by default),
   `socket_path()` (the socket inside it), `session_path(id)`
   (`johnnie/sessions/<id>` under `$XDG_STATE_HOME`, `~/.local/state` by
-  default — the daemon's dir for a session, holding a job's `runs/`) and
+  default — daemon-owned, holding a job's `runs/`) and
   `workspace_path(id)` (the session's `workspace/` subdir — the single place
   workspace paths are built, the only dir the sandbox writes), `config_path()` (the
   config file under the XDG config home) and `home()` (`$HOME` as bytes —
@@ -90,13 +90,15 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   `run_bash` call, where `run_bash` runs, shared by the session's subagents).
   The dir outlives the session — nothing deletes it (the very reason workspaces
   live under the XDG state home rather than in `/tmp`).
-  `Session::new(id, model, context_size, channel, preamble, IntoIterator<Item = ToolName>, depth)` builds
-  a session from any channel, preamble and toolset; `depth` is the session's
-  generation (`0` is the daemon's own), `id` names the session's workspace:
-  `None` mints a uuid (a socket session, or a Telegram session — `/new` then
-  starts with a fresh workspace, like a reconnecting socket client does),
-  `Some` shares the named workspace — a subagent inherits its parent's id,
-  a job passes its name.
+  `Session::new(channel, preamble, model, context_size, workspace, IntoIterator<Item = ToolName>, depth)`
+  builds a session from any channel, preamble and toolset; `depth` is the
+  session's generation (`0` is the daemon's own), `workspace` is the
+  session's `run_bash` dir: `None` derives one from a freshly minted uuid (a
+  socket session, or a Telegram session — `/new` then starts with a fresh
+  workspace, like a reconnecting socket client does), `Some` shares an
+  existing dir — a subagent is passed its parent's workspace, a job a dir
+  named after itself. The session's own uuid `id` is minted at construction
+  for the logs alone.
   The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL` + `0`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel at its parent's depth + 1. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
@@ -149,7 +151,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   deferred) and hangs the channel up (`recv` returns `None`). `serve` — the
   twin of `socket::serve` — runs a fresh
   session over the channel `Session::serve` handed back (keeping the update
-  offset, with a fresh workspace id); a failed session ends `serve` with `Err` (a supervisor restart
+  offset, on a fresh workspace); a failed session ends `serve` with `Err` (a supervisor restart
   rebuilds the channel); a `/new` sent mid-turn lands after the turn ends.
   Streams progress as
   `sendRichMessageDraft` (throttled to 1/s) and delivers each assembled message
@@ -181,9 +183,9 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   whose fire time comes first, replaying fire times that came due during earlier
   runs in order — nothing overlaps or is skipped. Each
   run is a fresh `Session` over `Oneshot` (depth `0`, the config `preamble`,
-  `id` = the job's name); its report is saved to
+  a workspace named after itself); its report is saved to
   `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md` — in the
-  session dir, outside the job's writable workspace, so a run cannot rewrite
+  job's own dir, beside its workspace, so a run cannot rewrite
   its own history — an empty
   report only logs a `warn!`. An unparsable or never-firing cron
   expression stops the daemon at startup, a failing run just logs.
@@ -199,7 +201,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   keeps its deliberate 30s `getUpdates` long-poll), and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
   (`ToolName::register(server, facts)` adds the concrete tool to a `ToolServer`, baking
-  in the session's `SessionFacts` (id, workspace, model, context size, depth and whole
+  in the session's `SessionFacts` (workspace, model, context size, depth and whole
   toolset) wherever a tool needs it — rig implements `Tool` for every `PortableTool`,
   so no erasing wrapper is needed). A session's `ToolServer` is assembled
   dynamically from the names it was given.
@@ -224,7 +226,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   now (bwrap is its pid namespace's init, so its whole process tree dies) and
   tokio reaps it in the background
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
-  and compaction, inheriting the parent's id and `run_bash` workspace) served over `Oneshot`, and returns its final
+  and compaction, sharing the parent's `run_bash` workspace) served over `Oneshot`, and returns its final
   report as the tool result; the caller names the subagent's tools
   (`tools: [ToolName]` is required, `[]` for a tool-less agent) only from its own
   toolset — the tool's generated schema narrows the `tools` enum to the caller's

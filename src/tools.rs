@@ -39,7 +39,6 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
 
 /// The session's facts `ToolName::register` bakes into the tools that need them.
 pub struct SessionFacts<'a> {
-    pub id: &'a str,
     pub workspace: &'a Path,
     pub model: &'a DynModel<Completion>,
     pub context_size: u64,
@@ -94,9 +93,9 @@ impl ToolName {
             Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
                 facts.model.clone(),
                 facts.context_size,
-                facts.id.to_string(),
-                facts.depth,
+                facts.workspace.to_path_buf(),
                 facts.toolset.to_vec(),
+                facts.depth,
             )),
         }
     }
@@ -134,7 +133,6 @@ mod tests {
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let workspace = std::env::temp_dir();
         let facts = super::SessionFacts {
-            id: "test",
             workspace: &workspace,
             model: &model,
             context_size: 10_000,

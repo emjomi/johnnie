@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use rig::{
     DynModel,
     operation::Completion,
@@ -23,12 +25,11 @@ pub struct SpawnAgentArgs {
 }
 
 /// Delegates the task to a fresh subagent session and returns its final
-/// report; the subagent inherits this session's id and so shares its
-/// `run_bash` workspace.
+/// report; the subagent shares this session's `run_bash` workspace.
 pub struct SpawnAgent {
     model: DynModel<Completion>,
     context_size: u64,
-    id: String,
+    workspace: PathBuf,
     depth: usize,
     /// The caller's toolset: a subagent may only be given a subset of it.
     toolset: Vec<ToolName>,
@@ -38,16 +39,16 @@ impl SpawnAgent {
     pub fn new(
         model: DynModel<Completion>,
         context_size: u64,
-        id: String,
-        depth: usize,
+        workspace: PathBuf,
         toolset: Vec<ToolName>,
+        depth: usize,
     ) -> Self {
         Self {
             model,
             context_size,
-            id,
-            depth,
+            workspace,
             toolset,
+            depth,
         }
     }
 }
@@ -113,11 +114,11 @@ impl PortableTool for SpawnAgent {
             ));
         }
         let session = Session::new(
-            Some(self.id.clone()),
-            self.model.clone(),
-            self.context_size,
             Oneshot::new(args.prompt),
             SUBAGENT_PREAMBLE,
+            self.model.clone(),
+            self.context_size,
+            Some(self.workspace.clone()),
             args.tools,
             self.depth + 1,
         )
@@ -165,9 +166,9 @@ mod tests {
         SpawnAgent::new(
             MockCompletionModel::from_stream_turns(turns).erase(),
             10_000,
-            "test".into(),
-            depth,
+            PathBuf::from("/test"),
             toolset,
+            depth,
         )
     }
 
@@ -221,13 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_the_parent_lacks_is_refused_without_a_subagent() {
-        let agent = SpawnAgent::new(
-            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase(),
-            10_000,
-            "test".into(),
-            0,
-            vec![ToolName::WebSearch],
-        );
+        let agent = subagent(Vec::new(), vec![ToolName::WebSearch], 0);
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: vec![ToolName::RunBash],

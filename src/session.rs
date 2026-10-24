@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use futures::StreamExt;
 use johnnie::{Outgoing, workspace_path};
@@ -22,10 +24,10 @@ use crate::{
 const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and a
-/// workspace named by its `id` under `$XDG_STATE_HOME`/johnnie/sessions (the
-/// `run_bash` sandbox's `/tmp`). Nothing ever deletes it.
+/// `run_bash` workspace (the sandbox's `/tmp`). Nothing ever deletes it.
+/// The `id` is the session's own identity, minted at construction for the logs.
 pub struct Session<C: Channel> {
-    id: String,
+    id: Uuid,
     agent: Agent,
     channel: C,
     history: Vec<Message>,
@@ -33,28 +35,31 @@ pub struct Session<C: Channel> {
 }
 
 impl<C: Channel> Session<C> {
-    /// `id` names the session's workspace under the state home: `None` mints
-    /// a uuid, `Some` shares the named workspace (`spawn_agent` passes the
-    /// parent's id, a job passes its name). `run_bash` creates the dir on
-    /// first call. `depth` is the session's generation (`0` is the daemon's
-    /// own).
+    /// `workspace` is the session's `run_bash` dir: `None` derives one from a
+    /// freshly minted uuid under `$XDG_STATE_HOME`/johnnie/sessions, `Some`
+    /// shares an existing dir (`spawn_agent` passes the parent's workspace, a
+    /// job a dir named after itself). The dir is created on the first
+    /// `run_bash` call. `depth` is the session's generation (`0` is the
+    /// daemon's own).
     pub fn new(
-        id: Option<String>,
-        model: DynModel<Completion>,
-        context_size: u64,
         channel: C,
         preamble: &str,
+        model: DynModel<Completion>,
+        context_size: u64,
+        workspace: Option<PathBuf>,
         tools: impl IntoIterator<Item = ToolName>,
         depth: usize,
     ) -> Result<Self> {
-        let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let workspace = workspace_path(&id)?;
+        let id = Uuid::new_v4();
+        let workspace = match workspace {
+            Some(workspace) => workspace,
+            None => workspace_path(&id.to_string())?,
+        };
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
         let tools: Vec<ToolName> = tools.into_iter().collect();
         let facts = SessionFacts {
-            id: &id,
             workspace: &workspace,
             model: &model,
             context_size,
@@ -233,14 +238,14 @@ mod tests {
         ])
         .erase();
         let session = Session::new(
-            Some("tool-events-test".into()),
-            model,
-            10_000,
             Recorder {
                 prompt: Some("go".into()),
                 ..Default::default()
             },
             "preamble",
+            model,
+            10_000,
+            None,
             [ToolName::SpawnAgent],
             0,
         )

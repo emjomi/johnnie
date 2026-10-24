@@ -76,11 +76,11 @@ async fn main() -> Result<()> {
                 let preamble = preamble.clone();
                 async move {
                     Session::new(
-                        None,
-                        model,
-                        context_size,
                         channel,
                         &preamble,
+                        model,
+                        context_size,
+                        None,
                         ToolName::ALL,
                         0,
                     )?
@@ -99,11 +99,11 @@ async fn main() -> Result<()> {
             let preamble = preamble.clone();
             async move {
                 Session::new(
-                    None,
-                    model,
-                    context_size,
                     channel,
                     &preamble,
+                    model,
+                    context_size,
+                    None,
                     ToolName::ALL,
                     0,
                 )?
