@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use futures::StreamExt;
 use johnnie::{Outgoing, workspace_path};
 use rig::{
@@ -25,41 +25,85 @@ const MAX_TURNS: usize = 1000;
 
 /// One conversation over a channel: a dedicated agent, message history, and a
 /// `run_bash` workspace (the sandbox's `/tmp`). Nothing ever deletes it.
-/// The `id` is the session's own identity, minted at construction for the logs.
+/// Its `id` — its place in the delegation tree — is for the logs alone.
 pub struct Session<C: Channel> {
-    id: Uuid,
+    id: String,
     agent: Agent,
     channel: C,
     history: Vec<Message>,
     compaction: Compaction,
 }
 
-impl<C: Channel> Session<C> {
-    /// `workspace` is the session's `run_bash` dir: `None` derives one from a
-    /// freshly minted uuid under `$XDG_STATE_HOME`/johnnie/sessions, `Some`
-    /// shares an existing dir (`spawn_agent` passes the parent's workspace, a
-    /// job a dir named after itself). The dir is created on the first
-    /// `run_bash` call. `depth` is the session's generation (`0` is the
-    /// daemon's own).
-    pub fn new(
-        channel: C,
-        preamble: &str,
-        model: DynModel<Completion>,
-        context_size: u64,
-        workspace: Option<PathBuf>,
-        tools: impl IntoIterator<Item = ToolName>,
-        depth: usize,
-    ) -> Result<Self> {
-        let id = Uuid::new_v4();
-        let workspace = match workspace {
-            Some(workspace) => workspace,
-            None => workspace_path(&id.to_string())?,
-        };
+/// The only way to a `Session`: each of its three origin methods consumes the
+/// builder and yields the finished `Session` — a session can never carry two
+/// origins, or none.
+pub struct SessionBuilder<C: Channel> {
+    channel: C,
+    preamble: String,
+    model: DynModel<Completion>,
+    context_size: u64,
+    tools: Vec<ToolName>,
+}
+
+impl<C: Channel> SessionBuilder<C> {
+    /// A root session: id — a fresh uuid tag, workspace — derived from it,
+    /// depth 0.
+    pub fn root(self) -> Result<Session<C>> {
+        let id = Uuid::new_v4().simple().to_string();
+        let workspace = workspace_path(&id)?;
+        Ok(self.bake(id, workspace, 0))
+    }
+
+    /// A job: id and workspace dir are its name, depth 0. The name doubles as
+    /// a path component under the sessions root, so anything that is not a
+    /// slug — and would escape or collapse onto that root — is refused here
+    /// too, whatever the caller validated earlier.
+    pub fn named(self, name: impl Into<String>) -> Result<Session<C>> {
+        let id = name.into();
+        ensure!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')),
+            "session name '{}' must be a slug: lowercase letters, digits, '-' or '_'",
+            id
+        );
+        let workspace = workspace_path(&id)?;
+        Ok(self.bake(id, workspace, 0))
+    }
+
+    /// A subagent: id — `parent_id.index`, workspace — the parent's,
+    /// depth — `parent_depth + 1`; the workspace is given, not derived, so
+    /// unlike the other origins this cannot fail.
+    pub fn spawned_by(
+        self,
+        parent_id: &str,
+        index: usize,
+        parent_depth: usize,
+        workspace: impl Into<PathBuf>,
+    ) -> Session<C> {
+        self.bake(
+            format!("{parent_id}.{index}"),
+            workspace.into(),
+            parent_depth + 1,
+        )
+    }
+
+    /// The origin methods' shared tail: a `Session` is assembled from a given
+    /// identity only.
+    fn bake(self, id: String, workspace: PathBuf, depth: usize) -> Session<C> {
+        let Self {
+            channel,
+            preamble,
+            model,
+            context_size,
+            tools,
+        } = self;
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
-        let tools: Vec<ToolName> = tools.into_iter().collect();
         let facts = SessionFacts {
+            id: &id,
             workspace: &workspace,
             model: &model,
             context_size,
@@ -75,24 +119,43 @@ impl<C: Channel> Session<C> {
         let compactor = Compactor::new(
             model.clone(),
             context_size,
-            preamble,
+            &preamble,
             tool_handle.static_tool_defs(),
         );
         let compaction = compactor.handle();
         let agent = AgentBuilder::new(model)
-            .preamble(preamble)
+            .preamble(&preamble)
             .tool_server_handle(tool_handle)
             .default_max_turns(MAX_TURNS)
             .add_hook(compactor)
             .build();
 
-        Ok(Self {
+        Session {
             id,
             agent,
             channel,
             history: Vec::new(),
             compaction,
-        })
+        }
+    }
+}
+
+impl<C: Channel> Session<C> {
+    /// Starts a `Session`.
+    pub fn builder(
+        channel: C,
+        preamble: impl Into<String>,
+        model: DynModel<Completion>,
+        context_size: u64,
+        tools: impl IntoIterator<Item = ToolName>,
+    ) -> SessionBuilder<C> {
+        SessionBuilder {
+            channel,
+            preamble: preamble.into(),
+            model,
+            context_size,
+            tools: tools.into_iter().collect(),
+        }
     }
 
     /// Serves the channel until it hangs up, then hands it back.
@@ -214,6 +277,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn named_refuses_a_name_that_is_not_a_slug() {
+        let model =
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
+        for name in ["", "My Job", "a/b", ".."] {
+            assert!(
+                Session::builder(Recorder::default(), "", model.clone(), 1, [])
+                    .named(name)
+                    .is_err(),
+                "`{name}` would escape or collapse onto the sessions root"
+            );
+        }
+        assert!(
+            Session::builder(Recorder::default(), "", model, 1, [])
+                .named("a-b_1")
+                .is_ok(),
+            "a slug must name a session"
+        );
+    }
+
     /// The tool runs as `spawn_agent` over its own `Oneshot`: the subagent
     /// consumes the scripted turn between the call and the parent's answer.
     #[tokio::test]
@@ -237,7 +320,7 @@ mod tests {
             ],
         ])
         .erase();
-        let session = Session::new(
+        let session = Session::builder(
             Recorder {
                 prompt: Some("go".into()),
                 ..Default::default()
@@ -245,11 +328,10 @@ mod tests {
             "preamble",
             model,
             10_000,
-            None,
             [ToolName::SpawnAgent],
-            0,
         )
-        .expect("a session from a mock model");
+        .root()
+        .expect("a root session from a mock model");
 
         let channel = session.serve().await.expect("the turn settles");
 

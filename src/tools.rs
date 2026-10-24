@@ -39,6 +39,8 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
 
 /// The session's facts `ToolName::register` bakes into the tools that need them.
 pub struct SessionFacts<'a> {
+    /// the session's own id: `spawn_agent` builds its children's ids on it
+    pub id: &'a str,
     pub workspace: &'a Path,
     pub model: &'a DynModel<Completion>,
     pub context_size: u64,
@@ -91,6 +93,7 @@ impl ToolName {
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),
             Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
+                facts.id.to_string(),
                 facts.model.clone(),
                 facts.context_size,
                 facts.workspace.to_path_buf(),
@@ -131,9 +134,9 @@ mod tests {
     async fn args_failing_the_schema_are_refused_as_invalid() {
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
-        let workspace = std::env::temp_dir();
         let facts = super::SessionFacts {
-            workspace: &workspace,
+            id: "test",
+            workspace: std::path::Path::new("/tmp"),
             model: &model,
             context_size: 10_000,
             depth: 0,

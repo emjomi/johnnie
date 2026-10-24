@@ -355,8 +355,11 @@ impl Telegram {
     }
     /// Empties the message under assembly into the API messages its parts pack into.
     fn take_messages(&mut self) -> Vec<String> {
-        let parts = std::mem::take(&mut self.parts);
-        pack(parts.iter().flat_map(Part::blocks))
+        pack(
+            std::mem::take(&mut self.parts)
+                .iter()
+                .flat_map(Part::blocks),
+        )
     }
     /// Delivers the message under assembly and starts the next one; a sent
     /// message clears the draft previewing it, so only a delivered message

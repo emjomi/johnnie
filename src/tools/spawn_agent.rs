@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use rig::{
     DynModel,
@@ -27,16 +30,22 @@ pub struct SpawnAgentArgs {
 /// Delegates the task to a fresh subagent session and returns its final
 /// report; the subagent shares this session's `run_bash` workspace.
 pub struct SpawnAgent {
+    /// The session's own id: the `parent_id` of the children it spawns.
+    id: String,
     model: DynModel<Completion>,
     context_size: u64,
     workspace: PathBuf,
     depth: usize,
     /// The caller's toolset: a subagent may only be given a subset of it.
     toolset: Vec<ToolName>,
+    /// The next child's `index`: atomic because several tool calls of one
+    /// turn may run against one `&self`; per-parent by construction.
+    counter: AtomicUsize,
 }
 
 impl SpawnAgent {
     pub fn new(
+        id: String,
         model: DynModel<Completion>,
         context_size: u64,
         workspace: PathBuf,
@@ -44,11 +53,13 @@ impl SpawnAgent {
         depth: usize,
     ) -> Self {
         Self {
+            id,
             model,
             context_size,
             workspace,
             toolset,
             depth,
+            counter: AtomicUsize::new(0),
         }
     }
 }
@@ -113,18 +124,19 @@ impl PortableTool for SpawnAgent {
                 "The prompt is empty. Describe the complete task for the subagent.",
             ));
         }
-        let session = Session::new(
+        let session = Session::builder(
             Oneshot::new(args.prompt),
             SUBAGENT_PREAMBLE,
             self.model.clone(),
             self.context_size,
-            Some(self.workspace.clone()),
             args.tools,
-            self.depth + 1,
         )
-        .map_err(|err| {
-            ToolExecutionError::other(format!("The subagent session failed to start ({err:#})."))
-        })?;
+        .spawned_by(
+            &self.id,
+            self.counter.fetch_add(1, Ordering::Relaxed),
+            self.depth,
+            self.workspace.clone(),
+        );
 
         // a separate task: a panic must not reach the caller's session; and a
         // dropped JoinSet aborts its unfinished tasks, so dropping the call
@@ -164,6 +176,7 @@ mod tests {
         depth: usize,
     ) -> SpawnAgent {
         SpawnAgent::new(
+            "test".into(),
             MockCompletionModel::from_stream_turns(turns).erase(),
             10_000,
             PathBuf::from("/test"),

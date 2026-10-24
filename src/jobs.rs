@@ -6,7 +6,7 @@ use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use johnnie::{session_path, workspace_path};
+use johnnie::session_path;
 
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
 
@@ -75,15 +75,14 @@ async fn run(
     preamble: &str,
 ) -> Result<()> {
     info!("starting");
-    let session = Session::new(
+    let session = Session::builder(
         Oneshot::new(job.prompt.clone()),
         preamble,
         model.clone(),
         context_size,
-        Some(workspace_path(&job.name)?),
         job.tools.clone(),
-        0,
-    )?;
+    )
+    .named(job.name.clone())?;
     let channel = session.serve().await?;
 
     let report = channel.report.trim();
@@ -96,8 +95,7 @@ async fn run(
     tokio::fs::create_dir_all(&runs)
         .await
         .with_context(|| format!("failed to create {}", runs.display()))?;
-    let stamp = Zoned::now().strftime(REPORT_STAMP).to_string();
-    let path = runs.join(format!("{stamp}.md"));
+    let path = runs.join(format!("{}.md", Zoned::now().strftime(REPORT_STAMP)));
     tokio::fs::write(&path, format!("{report}\n"))
         .await
         .with_context(|| format!("failed to save the report to {}", path.display()))?;

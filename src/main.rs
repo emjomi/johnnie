@@ -75,17 +75,10 @@ async fn main() -> Result<()> {
                 let model = model.clone();
                 let preamble = preamble.clone();
                 async move {
-                    Session::new(
-                        channel,
-                        &preamble,
-                        model,
-                        context_size,
-                        None,
-                        ToolName::ALL,
-                        0,
-                    )?
-                    .serve()
-                    .await
+                    Session::builder(channel, &preamble, model, context_size, ToolName::ALL)
+                        .root()?
+                        .serve()
+                        .await
                 }
             },
         ));
@@ -98,18 +91,11 @@ async fn main() -> Result<()> {
             let model = model.clone();
             let preamble = preamble.clone();
             async move {
-                Session::new(
-                    channel,
-                    &preamble,
-                    model,
-                    context_size,
-                    None,
-                    ToolName::ALL,
-                    0,
-                )?
-                .serve()
-                .await
-                .map(drop)
+                Session::builder(channel, &preamble, model, context_size, ToolName::ALL)
+                    .root()?
+                    .serve()
+                    .await
+                    .map(drop)
             }
         }));
     } else {
