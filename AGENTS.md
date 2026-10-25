@@ -249,7 +249,15 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   nor a vanished caller can harm the daemon
 - `web_fetch` — fetch a URL over the shared `WEB_CLIENT`; HTML is converted to markdown
   with `dom_query`; a non-2xx response returns the status instead of the page, a
-  `WEB_TIMEOUT` expiry the timeout message
+  `WEB_TIMEOUT` expiry the timeout message; a successfully fetched page is converted
+  once and its content sits in the process-wide `WEB_FETCH_CACHE` shared by every
+  session and subagent — so a URL is downloaded and converted once and its later
+  `start_index` pages are served from the cache; every fetch or read of a page
+  re-arms its `WEB_FETCH_TTL` (10 min), so a page read page by page is never
+  re-fetched — an expired page is not dropped on expiry but by the next insert,
+  whose sweep leaves the map no larger than one TTL window of distinct URLs
+  (only concurrent first fetches of a URL convert it twice); a failure is never
+  cached
 - `web_search` — DuckDuckGo HTML endpoint over the shared `WEB_CLIENT`, returns numbered
   results; a non-2xx response returns the status, a `WEB_TIMEOUT` expiry the timeout
   message

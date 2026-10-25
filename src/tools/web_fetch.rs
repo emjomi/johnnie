@@ -1,8 +1,33 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
 use dom_query::Document;
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use rig::tool::PortableTool;
 
 use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT, WEB_CLIENT, web_timeout_message};
+
+/// How long a cached page is served after it was last fetched or read.
+const WEB_FETCH_TTL: Duration = Duration::from_mins(10);
+
+/// Converted pages of the whole daemon: every session and subagent shares this
+/// one cache, so a URL is fetched and converted once.
+static WEB_FETCH_CACHE: LazyLock<Mutex<HashMap<String, CachedPage>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct CachedPage {
+    content: Arc<str>,
+    last_seen: Instant,
+}
+
+impl CachedPage {
+    fn is_fresh(&self) -> bool {
+        self.last_seen.elapsed() <= WEB_FETCH_TTL
+    }
+}
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebFetchArgs {
@@ -13,6 +38,37 @@ pub struct WebFetchArgs {
 }
 
 pub struct WebFetch;
+
+/// The cached content of `url`; a hit re-arms its TTL, so a page read across
+/// pages is never re-fetched. A poisoned map is as good as a fresh one: the
+/// lock only ever guards plain map operations.
+fn cached_page(url: &str) -> Option<Arc<str>> {
+    WEB_FETCH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(url)
+        .filter(|page| page.is_fresh())
+        .map(|page| {
+            page.last_seen = Instant::now();
+            page.content.clone()
+        })
+}
+
+/// The cache's only eviction: an insert is the only way a page enters the map,
+/// so every insert first sweeps the expired pages.
+fn cache_page(url: &str, content: String) {
+    let mut pages = WEB_FETCH_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pages.retain(|_, page| page.is_fresh());
+    pages.insert(
+        url.to_owned(),
+        CachedPage {
+            content: content.into(),
+            last_seen: Instant::now(),
+        },
+    );
+}
 
 impl PortableTool for WebFetch {
     const NAME: &'static str = "web_fetch";
@@ -30,6 +86,10 @@ impl PortableTool for WebFetch {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        if let Some(content) = cached_page(&args.url) {
+            return Ok(paginate(&content, args.start_index));
+        }
+
         let response = match WEB_CLIENT
             .get(&args.url)
             .header(USER_AGENT, COMMON_USER_AGENT)
@@ -69,7 +129,9 @@ impl PortableTool for WebFetch {
                 .to_string()
         };
 
-        Ok(paginate(&content, args.start_index))
+        let page = paginate(&content, args.start_index);
+        cache_page(&args.url, content);
+        Ok(page)
     }
 }
 
@@ -105,7 +167,12 @@ fn paginate(content: &str, start_index: Option<usize>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TOOL_OUTPUT_LIMIT, paginate};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        CachedPage, TOOL_OUTPUT_LIMIT, WEB_FETCH_CACHE, WEB_FETCH_TTL, cache_page, cached_page,
+        paginate,
+    };
 
     fn doc(chars: usize) -> String {
         (0..chars)
@@ -161,6 +228,54 @@ mod tests {
             paginate("", None),
             "Nothing to read at start_index 0: the document has 0 characters."
         );
+    }
+
+    // These tests share the one static map, so each works under its own url.
+
+    #[test]
+    fn a_fresh_page_is_served_from_the_cache() {
+        cache_page("http://fresh", "hello".into());
+        assert_eq!(cached_page("http://fresh").as_deref(), Some("hello"));
+        assert_eq!(cached_page("http://never-fetched").as_deref(), None);
+    }
+
+    #[test]
+    fn an_expired_page_is_a_miss_and_the_next_insert_forgets_it() {
+        WEB_FETCH_CACHE.lock().unwrap().insert(
+            "http://expired".to_owned(),
+            CachedPage {
+                content: "x".repeat(10).into(),
+                last_seen: Instant::now() - WEB_FETCH_TTL * 2,
+            },
+        );
+
+        assert_eq!(cached_page("http://expired").as_deref(), None);
+        cache_page("http://swept", "hello".into());
+        assert!(
+            !WEB_FETCH_CACHE
+                .lock()
+                .unwrap()
+                .contains_key("http://expired"),
+            "the expired entry outlived the next insert"
+        );
+    }
+
+    #[test]
+    fn re_fetching_a_page_replaces_its_cached_copy() {
+        cache_page("http://replaced", "first".into());
+        cache_page("http://replaced", "second".into());
+        assert_eq!(cached_page("http://replaced").as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn reading_a_fresh_page_rearms_its_ttl() {
+        cache_page("http://read", "hello".into());
+        let fetched_at = WEB_FETCH_CACHE.lock().unwrap()["http://read"].last_seen;
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(cached_page("http://read").as_deref(), Some("hello"));
+
+        let read_at = WEB_FETCH_CACHE.lock().unwrap()["http://read"].last_seen;
+        assert!(read_at > fetched_at, "the read did not re-arm the TTL");
     }
 
     #[test]
