@@ -82,7 +82,7 @@ async fn run(
         context_size,
         job.tools.clone(),
     )
-    .named(job.name.clone())?;
+    .named(&job.name)?;
     let channel = session.serve().await?;
 
     let report = channel.report.trim();

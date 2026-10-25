@@ -93,18 +93,18 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   A `Session` is built only by `Session::builder(channel, preamble, model,
   context_size, IntoIterator<Item = ToolName>)` plus exactly one terminal
   origin method on the builder, which consumes it and yields the `Session`:
-  `root()` (the id is a freshly minted short uuid tag, the `run_bash` dir
-  derives from it, depth `0` — the socket and Telegram sessions; `/new` then
-  starts a fresh root, like a reconnecting socket client does), `named(name)`
-  (a job: the id and the workspace dir's name are the job's name),
-  `spawned_by(parent_id, index, parent_depth, workspace)` (a subagent: the id
-  is `parent_id.index`, the workspace is the parent's, depth
-  `parent_depth + 1`). An origin is terminal, so origins cannot be combined
-  and none can be skipped (there is no `build()` to call), and every id
-  format — the uuid tag and `{parent_id}.{index}` alike — stays private
-  knowledge of this module. `depth` is the session's generation (`0` is the
-  daemon's own); the id is the session's place in the delegation tree, for
-  the logs alone.
+  `root()` (a fresh `id: Uuid`, `parent_id: None`, the `run_bash` dir
+  derives from the id, depth `0` — the socket and Telegram sessions; `/new`
+  then starts a fresh root, like a reconnecting socket client does),
+  `named(name)` (a job: a fresh id with no parent; the job's slug is only the
+  workspace dir's name, never its id), `spawned_by(parent_id, parent_depth,
+  workspace)` (a subagent: a fresh id, `parent_id` — the parent's, the
+  workspace is the parent's, depth `parent_depth + 1`). An origin is
+  terminal, so origins cannot be combined and none can be skipped (there is
+  no `build()` to call). A session's identity is `id: Uuid` plus
+  `parent_id: Option<Uuid>` — the delegation tree as typed links, for the
+  logs alone (`serve`'s span carries both). `depth` is the session's
+  generation (`0` is the daemon's own).
   The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL`, a subagent is a session built from inside a
   tool over the one-turn `Oneshot` channel one generation below its parent. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
@@ -233,10 +233,9 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   tokio reaps it in the background
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
   and compaction, sharing the parent's `run_bash` workspace) served over `Oneshot`, and returns its final
-  report as the tool result; a child's id is `{parent_id}.{index}`, `index`
-  counted by the parent's own `SpawnAgent` instance (a per-parent `AtomicUsize`
-  — every session registers its own instance — atomic because several tool
-  calls of one turn may run against one `&self`); the caller names the subagent's tools
+  report as the tool result; a child's `parent_id` is the spawning session's
+  `id`, its own `id` a fresh uuid (uniqueness is the uuid's, so no per-parent
+  counter is kept); the caller names the subagent's tools
   (`tools: [ToolName]` is required, `[]` for a tool-less agent) only from its own
   toolset — the tool's generated schema narrows the `tools` enum to the caller's
   tools, and a call naming any other tool is refused as a tool error without

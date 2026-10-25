@@ -1,7 +1,4 @@
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::path::PathBuf;
 
 use rig::{
     DynModel,
@@ -9,6 +6,7 @@ use rig::{
     tool::{PortableTool, ToolExecutionError},
 };
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use crate::{channels::oneshot::Oneshot, session::Session, tools::ToolName};
 
@@ -30,22 +28,20 @@ pub struct SpawnAgentArgs {
 /// Delegates the task to a fresh subagent session and returns its final
 /// report; the subagent shares this session's `run_bash` workspace.
 pub struct SpawnAgent {
-    /// The session's own id: the `parent_id` of the children it spawns.
-    id: String,
+    /// The owning session's id: what the children it spawns record as
+    /// their `parent_id`.
+    parent_id: Uuid,
     model: DynModel<Completion>,
     context_size: u64,
     workspace: PathBuf,
     depth: usize,
     /// The caller's toolset: a subagent may only be given a subset of it.
     toolset: Vec<ToolName>,
-    /// The next child's `index`: atomic because several tool calls of one
-    /// turn may run against one `&self`; per-parent by construction.
-    counter: AtomicUsize,
 }
 
 impl SpawnAgent {
     pub fn new(
-        id: String,
+        parent_id: Uuid,
         model: DynModel<Completion>,
         context_size: u64,
         workspace: PathBuf,
@@ -53,13 +49,12 @@ impl SpawnAgent {
         depth: usize,
     ) -> Self {
         Self {
-            id,
+            parent_id,
             model,
             context_size,
             workspace,
             toolset,
             depth,
-            counter: AtomicUsize::new(0),
         }
     }
 }
@@ -131,12 +126,10 @@ impl PortableTool for SpawnAgent {
             self.context_size,
             args.tools,
         )
-        .spawned_by(
-            &self.id,
-            self.counter.fetch_add(1, Ordering::Relaxed),
-            self.depth,
-            self.workspace.clone(),
-        );
+        .spawned_by(self.parent_id, self.depth, self.workspace.clone())
+        .map_err(|err| {
+            ToolExecutionError::other(format!("The subagent could not start ({err:#})."))
+        })?;
 
         // a separate task: a panic must not reach the caller's session; and a
         // dropped JoinSet aborts its unfinished tasks, so dropping the call
@@ -176,7 +169,7 @@ mod tests {
         depth: usize,
     ) -> SpawnAgent {
         SpawnAgent::new(
-            "test".into(),
+            Uuid::nil(),
             MockCompletionModel::from_stream_turns(turns).erase(),
             10_000,
             PathBuf::from("/test"),

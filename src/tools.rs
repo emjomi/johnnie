@@ -12,6 +12,7 @@ use rig::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const TOOL_OUTPUT_LIMIT: usize = 8_000;
@@ -39,8 +40,8 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
 
 /// The session's facts `ToolName::register` bakes into the tools that need them.
 pub struct SessionFacts<'a> {
-    /// the session's own id: `spawn_agent` builds its children's ids on it
-    pub id: &'a str,
+    /// the session's own id: `spawn_agent` hands it to its children as their parent
+    pub id: Uuid,
     pub workspace: &'a Path,
     pub model: &'a DynModel<Completion>,
     pub context_size: u64,
@@ -93,7 +94,7 @@ impl ToolName {
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),
             Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
-                facts.id.to_string(),
+                facts.id,
                 facts.model.clone(),
                 facts.context_size,
                 facts.workspace.to_path_buf(),
@@ -111,7 +112,7 @@ mod tests {
         tool::{PortableTool, ToolContext, ToolErrorKind, server::ToolServer},
     };
 
-    use super::{ToolName, run_bash, spawn_agent, web_fetch, web_search};
+    use super::{ToolName, Uuid, run_bash, spawn_agent, web_fetch, web_search};
 
     #[test]
     fn tool_names_deserialize_from_the_tools_wire_names() {
@@ -135,7 +136,7 @@ mod tests {
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let facts = super::SessionFacts {
-            id: "test",
+            id: Uuid::nil(),
             workspace: std::path::Path::new("/tmp"),
             model: &model,
             context_size: 10_000,
