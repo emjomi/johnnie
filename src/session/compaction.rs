@@ -52,16 +52,23 @@ fn cut_point(history: &[Message], prompt: &Message) -> Option<usize> {
 
 /// A summary of the leading part of a transcript.
 #[derive(Clone)]
-pub struct Compacted {
-    summary: String,
+pub struct Summary {
+    text: String,
     /// Leading messages of the transcript (as rig sees it) the summary replaced.
     covered: usize,
 }
 
-impl Compacted {
+impl Summary {
+    /// Where the summary's cut falls within the messages the turn appended:
+    /// `covered` counts the history the turn started from as well, while rig
+    /// reports only what the turn appended, hence `input_len`.
+    pub fn cut_in_run(&self, input_len: usize) -> usize {
+        self.covered.saturating_sub(input_len)
+    }
+
     /// The transcript as the model should see it: the summary, then the rest.
     fn history(&self, transcript: &[Message]) -> Vec<Message> {
-        std::iter::once(summary_message(&self.summary))
+        std::iter::once(summary_message(&self.text))
             .chain(
                 transcript[self.covered.min(transcript.len())..]
                     .iter()
@@ -71,13 +78,21 @@ impl Compacted {
     }
 
     /// The transcript of the turn that follows: the summary, then what the run
-    /// appended that the summary does not cover. `covered` counts the history the
-    /// run started from as well, while rig reports only what the run appended,
-    /// hence `input_len`.
+    /// appended that the summary does not cover.
     pub fn persisted(&self, input_len: usize, run: Vec<Message>) -> Vec<Message> {
-        std::iter::once(summary_message(&self.summary))
-            .chain(run.into_iter().skip(self.covered.saturating_sub(input_len)))
+        std::iter::once(summary_message(&self.text))
+            .chain(run.into_iter().skip(self.cut_in_run(input_len)))
             .collect()
+    }
+
+    /// The history a turn that never settled resumes from: rig reported none
+    /// of its messages, so only the summary in force survives.
+    pub fn resumed(&self) -> Vec<Message> {
+        vec![summary_message(&self.text)]
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
     }
 }
 
@@ -86,7 +101,7 @@ struct CompactionState {
     /// `total_tokens` of the most recent model call; `None` while no call has
     /// reported a usage figure.
     tokens: Option<u64>,
-    compacted: Option<Compacted>,
+    in_force: Option<Summary>,
     /// Summaries the session has not shown on its channel yet.
     notices: Vec<String>,
 }
@@ -103,9 +118,10 @@ fn lock(state: &Mutex<CompactionState>) -> MutexGuard<'_, CompactionState> {
 pub struct Compaction(Arc<Mutex<CompactionState>>);
 
 impl Compaction {
-    /// Takes the summary in force: the session turns it into its history itself.
-    pub fn take(&self) -> Option<Compacted> {
-        lock(&self.0).compacted.take()
+    /// Takes the summary in force, if one is: the session turns it into its
+    /// history itself.
+    pub fn take(&self) -> Option<Summary> {
+        lock(&self.0).in_force.take()
     }
 
     /// Takes the summaries made since the last call: what the session shows
@@ -114,15 +130,11 @@ impl Compaction {
         std::mem::take(&mut lock(&self.0).notices)
     }
 
-    /// The history a turn that never reported a final response leaves behind: a
-    /// summary made mid-turn is all of it that survives, `None` when it made none.
-    pub fn stale_history(&self) -> Option<Vec<Message>> {
-        let mut state = lock(&self.0);
-        let compacted = state.compacted.take()?;
-        // the tallied tokens belonged to the transcript the summary replaced
-        state.tokens = None;
-        info!("resuming from the summary an unfinished turn left");
-        Some(vec![summary_message(&compacted.summary)])
+    /// Forgets the tallied tokens: a turn that resumed from a summary starts
+    /// from a transcript far smaller than the tokens were tallied over, so
+    /// they must not go on to trigger a summary of that summary.
+    pub fn forget_tokens(&self) {
+        lock(&self.0).tokens = None;
     }
 }
 
@@ -169,7 +181,7 @@ impl Compactor {
         &self,
         context: &[Message],
         event: &CompletionCallEvent<'_>,
-    ) -> Option<Compacted> {
+    ) -> Option<Summary> {
         let Some(covered) = cut_point(event.history, event.prompt) else {
             warn!("compaction skipped, the transcript has no safe prefix to replace");
             return None;
@@ -197,12 +209,15 @@ impl Compactor {
             return None;
         }
 
-        let compacted = Compacted { summary, covered };
+        let summary = Summary {
+            text: summary,
+            covered,
+        };
         let mut state = lock(&self.state);
-        state.compacted = Some(compacted.clone());
-        state.notices.push(compacted.summary.clone());
+        state.in_force = Some(summary.clone());
+        state.notices.push(summary.text.clone());
         info!("compacted {covered} leading messages");
-        Some(compacted)
+        Some(summary)
     }
 }
 
@@ -227,7 +242,7 @@ impl AgentHook for Compactor {
         let (mut in_force, tokens) = {
             let state = lock(&self.state);
             (
-                state.compacted.clone(),
+                state.in_force.clone(),
                 state
                     .tokens
                     .filter(|tokens| *tokens >= self.threshold_tokens),
@@ -239,15 +254,15 @@ impl AgentHook for Compactor {
             // force standing for the messages it replaced — keeps a long,
             // tool-heavy turn inside the window, not just the first call
             let context = match &in_force {
-                Some(compacted) => compacted.history(event.history),
+                Some(summary) => summary.history(event.history),
                 None => event.history.to_vec(),
             };
             in_force = self.summarize(&context, &event).await.or(in_force);
         }
 
         match in_force {
-            Some(compacted) => CompletionCallAction::patch(
-                RequestPatch::new().history(compacted.history(event.history)),
+            Some(summary) => CompletionCallAction::patch(
+                RequestPatch::new().history(summary.history(event.history)),
             ),
             None => CompletionCallAction::continue_run(),
         }
@@ -545,22 +560,22 @@ mod tests {
             }
         }
         assert_eq!(harness.summaries.requests().len(), 1);
-        let stale = harness
+        // as `Session::turn` settles a dead turn: the summary is its whole
+        // history, and the tokens tallied for the transcript the summary
+        // replaced are forgotten so that they cannot summarize the summary
+        let in_force = harness
             .compaction
-            .stale_history()
+            .take()
             .expect("the summary survives the dead turn");
-
-        // the next turn starts from [summary] alone: the tokens the dead turn
-        // left were tallied before the summary replaced their transcript, so
-        // they must not trigger a summary of the summary
-        drive(&harness, "next", stale).await;
+        harness.compaction.forget_tokens();
+        drive(&harness, "next", in_force.resumed()).await;
         assert_eq!(harness.summaries.requests().len(), 1);
     }
 
     #[test]
     fn the_next_turn_keeps_what_the_summary_does_not_cover() {
-        let compacted = Compacted {
-            summary: "the summary".to_string(),
+        let summary = Summary {
+            text: "the summary".to_string(),
             covered: 3,
         };
         let run = vec![
@@ -573,7 +588,7 @@ mod tests {
         // `covered` counts the two messages the turn started from as well, so the
         // tail starts with the call the summary left standing
         assert_eq!(
-            compacted.persisted(2, run),
+            summary.persisted(2, run),
             vec![
                 summary_message("the summary"),
                 Message::assistant("a call"),

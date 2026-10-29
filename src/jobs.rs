@@ -6,12 +6,7 @@ use rig::{DynModel, operation::Completion};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use johnnie::session_path;
-
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
-
-/// Report filename stamp; milliseconds keep replayed runs distinct.
-const REPORT_STAMP: &str = "%Y-%m-%dT%H:%M:%S%.3f";
 
 /// Runs the config's jobs sequentially by fire time, replaying the fire times
 /// due during a run instead of skipping them. A never-firing expression is
@@ -64,8 +59,8 @@ pub async fn serve(
     }
 }
 
-/// One job run: a fresh headless session over `Oneshot` in the job's own
-/// workspace, its report saved beside it in the job dir's `runs/`.
+/// One job run: a fresh headless session over `Oneshot`; like any session it
+/// archives its own transcript, so a run saves no file of its own.
 /// The `job run` span names the job, so its logs below never repeat it.
 #[tracing::instrument(name = "job run", skip_all, fields(job = %job.name))]
 async fn run(
@@ -75,31 +70,16 @@ async fn run(
     preamble: &str,
 ) -> Result<()> {
     info!("starting");
-    let session = Session::builder(
+    Session::builder(
         Oneshot::new(job.prompt.clone()),
         preamble,
         model.clone(),
         context_size,
         job.tools.clone(),
     )
-    .named(&job.name)?;
-    let channel = session.serve().await?;
-
-    let report = channel.report.trim();
-    if report.is_empty() {
-        warn!("ended without a report: nothing saved");
-        return Ok(());
-    }
-    // outside the sandbox's writable workspace, so a run cannot rewrite its history
-    let runs = session_path(&job.name)?.join("runs");
-    tokio::fs::create_dir_all(&runs)
-        .await
-        .with_context(|| format!("failed to create {}", runs.display()))?;
-    let path = runs.join(format!("{}.md", Zoned::now().strftime(REPORT_STAMP)));
-    tokio::fs::write(&path, format!("{report}\n"))
-        .await
-        .with_context(|| format!("failed to save the report to {}", path.display()))?;
-    info!("report saved to {}", path.display());
+    .named(&job.name)?
+    .serve()
+    .await?;
     Ok(())
 }
 
@@ -143,17 +123,5 @@ mod tests {
                 "{expression}"
             );
         }
-    }
-
-    #[test]
-    fn a_report_stamp_is_a_safe_filename() {
-        let stamp = Zoned::now().strftime(REPORT_STAMP).to_string();
-        assert!(
-            stamp.len() == 23
-                && stamp
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'T' | b':' | b'.')),
-            "{stamp}"
-        );
     }
 }

@@ -6,13 +6,16 @@ Johnnie — a personal AI agent in Rust built on the `rig` framework. A daemon s
 the agent concurrently over two channels: Telegram (long polling, rich messages) and
 per-connection sessions over a Unix socket, and fires cron-scheduled autonomous jobs.
 The `johnnie-cli` binary is a client that talks to the daemon through that socket.
+Every message a session finishes — in root, job and subagent sessions alike — is
+appended as one JSON line to the session log of its root session's dir under the
+XDG state home.
 
 ## Commands
 
 - `cargo run` — start the daemon (requires `config.toml`; `bwrap` must be installed for `run_bash`)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon
 - `cargo clippy` — must pass with no warnings
-- `cargo test` — in-module unit tests (`src/compaction.rs` drives rig's
+- `cargo test` — in-module unit tests (`src/session/compaction.rs` drives rig's
   `MockCompletionModel`, behind rig's `test-utils` feature); no CI.
 
 ## Configuration
@@ -24,10 +27,10 @@ unparsable, or zero-`context_size` config stops the daemon:
 | Section | Fields | Purpose |
 |---|---|---|
 | `preamble` | | the agent's system prompt |
-| `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally the local `johnnie-mitmdump` logging proxy), key, and model; the context size is what compaction is timed off |
+| `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally a local `llama.cpp`), key, and model; the context size is what compaction is timed off |
 | `channels.telegram` | `enabled`, `token`, `user_id` | Bot token; the only user allowed to talk to the bot |
 | `channels.socket` | `enabled` | the Unix-socket channel `johnnie-cli` talks to |
-| `jobs` | `name`, `cron`, `tools`, `prompt` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the workspace dir), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), its toolset, and the non-empty prompt of each run |
+| `jobs` | `name`, `cron`, `tools`, `prompt` | scheduled tasks — the section is required, possibly empty: unique slug name (lowercase letters, digits, `-`, `_`; doubles as the session dir name), a croner expression (the 5 standard Unix fields, or 6 with seconds first; local time), its toolset, and the non-empty prompt of each run |
 
 `enabled` is required of every channel: one switched off is never started (the
 bot is not polled, the socket is not bound), so with both switched off the daemon
@@ -36,39 +39,39 @@ runs only its `jobs`.
 `.env` in the repo root (gitignored, loaded via `dotenv`) keeps only environment
 variables: `RUST_LOG` (log-level filter; `.env` ships `warn,johnnie=info`),
 `HTTPS_PROXY` / `HTTP_PROXY`, and `NO_PROXY` (`127.0.0.1,localhost` — without it
-the completion to the local `johnnie-mitmdump` would leave through the external
+the completion to the local endpoint would leave through the external
 proxy).
 
 The daemon takes no arguments; `johnnie-cli` accepts `-p/--prompt <text>`, which
 starts the interactive session with that message already sent as its first turn.
 The socket is `/run/user/<uid>/johnnie.sock` (`<uid>` is the owner of `HOME`),
-session dirs live in `~/.local/state/johnnie/sessions/<id>` (a session's
-`run_bash` workspace is its `workspace/` subdir), and the
-config in `~/.config/johnnie/config.toml` — all three are the XDG fallbacks,
+sessions live in `~/.local/state/johnnie/sessions` — one dir per root session
+(`sessions/<id>/`) and per job (`sessions/<slug>/`), each holding the `transcript.jsonl`
+the whole delegation tree logs to and the `workspace/` its `run_bash` writes — and
+the config in `~/.config/johnnie/config.toml` — all three are the XDG fallbacks,
 used when `$XDG_RUNTIME_DIR` / `$XDG_STATE_HOME` / `$XDG_CONFIG_HOME` are
 unset, empty or relative (per the spec, only an absolute value counts as set).
 `johnnie-cli` does not read `.env` — it needs only `HOME` from the
 environment, so it works from any directory; the daemon keeps reading `.env`
 via `dotenv`, which walks up from its working directory (runit runs it in
-`services/johnnie`, so it finds the `.env` in the repo root).
+the repo root itself, so it finds the `.env` right there).
 
 ## Architecture
 
 - `src/lib.rs` — the wire protocol shared by both binaries: the `Outgoing` event
   enum, and the `TURN_END` sentinel line (`null`, never a valid `Outgoing`) that
   marks the turn end; newline-delimited JSON over the socket. Also the XDG
-  paths both binaries resolve: `xdg_dir()` (an XDG basedir value counts as set
-  only when absolute), `runtime_path()`
-  (the XDG runtime dir: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` by default),
-  `socket_path()` (the socket inside it), `session_path(id)`
-  (`johnnie/sessions/<id>` under `$XDG_STATE_HOME`, `~/.local/state` by
-  default — daemon-owned, holding a job's `runs/`) and
-  `workspace_path(id)` (the session's `workspace/` subdir — the single place
-  workspace paths are built, the only dir the sandbox writes), `config_path()` (the
-  config file under the XDG config home) and `home()` (`$HOME` as bytes —
-  callers only stat it or pass it on, so non-UTF-8 is fine).
+  fallbacks both binaries resolve: `xdg_dir()` (an XDG basedir value counts as set
+  only when absolute), `home()` (`$HOME` as a `PathBuf` — callers only stat it or
+  pass it to the sandbox), `runtime_path()`
+  (the XDG runtime dir: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` by default — `<uid>`
+  is the owner of `$HOME`) and `socket_path()` (the socket inside it). The rest of
+  the paths are resolved where they are used: the session dir by `session_path()`
+  (`src/session.rs`), the config file by `config_path()` (`src/config.rs`), a dir's
+  `transcript.jsonl` and `workspace/` by `Session::transcript` and
+  `SessionFacts::workspace`.
 - `src/config.rs` — `Config`: the daemon's whole configuration, deserialized from
-  `johnnie::config_path()` (`preamble`, `provider`, `channels`, `jobs`).
+  `config_path()` (`preamble`, `provider`, `channels`, `jobs`).
 - `src/main.rs` — the daemon: loads the `Config` and builds the OpenAI client from it — on a
   `reqwest-middleware` client with `reqwest-retry`'s `RetryTransientMiddleware` (bounded-jitter
   exponential backoff, 3 retries), because rig never retries a completion itself: a transient
@@ -86,35 +89,61 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   under a supervisor (runit): logs go to stderr via `tracing` (plain, no ANSI) for `svlogd`.
 - `src/session.rs` — `Session<C: Channel>`: one conversation over a channel with its own
   rig agent (max 1000 turns), its own `Vec<Message>` history,
-  and a workspace `~/.local/state/johnnie/sessions/<id>/workspace` (created on the first
+  and a dir (`sessions/<id>` for a root, `sessions/<slug>` for a job) holding
+  its `transcript.jsonl` log and its `workspace/` (the latter created on the first
   `run_bash` call, where `run_bash` runs, shared by the session's subagents).
-  The dir outlives the session — nothing deletes it (the very reason workspaces
-  live under the XDG state home rather than in `/tmp`).
+  A subagent's dir is its parent's, so a whole delegation tree logs to one
+  file. The dir outlives the session — nothing deletes it (the very reason it
+  lives under the XDG state home rather than in `/tmp`).
   A `Session` is built only by `Session::builder(channel, preamble, model,
   context_size, IntoIterator<Item = ToolName>)` plus exactly one terminal
   origin method on the builder, which consumes it and yields the `Session`:
-  `root()` (a fresh `id: Uuid`, `parent_id: None`, the `run_bash` dir
-  derives from the id, depth `0` — the socket and Telegram sessions; `/new`
+  `root()` (a fresh `id: Uuid`, `parent_id: None`, the dir derives from the
+  id, depth `0` — the socket and Telegram sessions; `/new`
   then starts a fresh root, like a reconnecting socket client does),
   `named(name)` (a job: a fresh id with no parent; the job's slug is only the
-  workspace dir's name, never its id), `spawned_by(parent_id, parent_depth,
-  workspace)` (a subagent: a fresh id, `parent_id` — the parent's, the
-  workspace is the parent's, depth `parent_depth + 1`). An origin is
+  dir's name, never its id — every run of the job shares that one dir and
+  log), `spawned_by(parent_id, parent_depth,
+  dir)` (a subagent: a fresh id, `parent_id` — the parent's, the
+  dir is the parent's, depth `parent_depth + 1`). An origin is
   terminal, so origins cannot be combined and none can be skipped (there is
   no `build()` to call). A session's identity is `id: Uuid` plus
-  `parent_id: Option<Uuid>` — the delegation tree as typed links, for the
-  logs alone (`serve`'s span carries both). `depth` is the session's
-  generation (`0` is the daemon's own).
+  `parent_id: Option<Uuid>` — the delegation tree as typed links; both key
+  `serve`'s span and the session's lines in its root's log (see `src/session/recorder.rs`).
+  `depth` is the session's generation (`0` is the daemon's own).
   The daemon's top-level sessions pass
   the config's `preamble` + `ToolName::ALL`, a subagent is a session built from inside a
-  tool over the one-turn `Oneshot` channel one generation below its parent. Its context is compacted by the `Compactor` hook — see `src/compaction.rs`.
+  tool over the one-turn `Oneshot` channel one generation below its parent. Its context is compacted by the `Compactor` hook — see `src/session/compaction.rs`.
   A call whose arguments were not a JSON object is not run — rig answers the model with
   invalid-arguments feedback — and the session shows its raw arguments.
-  Tool calls are not logged: the `johnnie-mitmdump` service (see Deployment) captures
-  every completion, so a call and its arguments are already in its flow dump.
   A failed `end_turn` is logged and the loop continues — a channel that cannot
   deliver a turn must not take the daemon down.
-- `src/compaction.rs` — `Compactor`: an agent hook that, once the last model call
+- `src/session/recorder.rs` — the session log (a `Session` submodule): every message every session finishes
+  (roots, jobs and subagents alike), one JSON line each, appended to the
+  `transcript.jsonl` of the session's dir as the
+  turn that finished them settles — so a turn reaches the log whole or not at
+  all. A subagent logs to its root's file, and all of a job's runs share
+  `sessions/<slug>/transcript.jsonl`, the `session` field telling the runs
+  apart. A
+  settled turn archives rig's own `Message`s of its run (a tool call carries
+  its arguments, raw text included when they were not a JSON object; a tool
+  result the output it answered with; an assistant turn its reasoning blocks)
+  with the in-force `compaction` line at the exact cut that summary made; a
+  turn that never settled archives only the summary in force (the one
+  `Summary::resumed` resumes from) and a `turn_failed` line with the error —
+  the same line a settled turn that could not be delivered appends after its
+  messages. The reader contract: every line stands alone (`timestamp` RFC 3339
+  of the turn's end with its offset and zone annotation, `session` — the
+  session's uuid in the hyphenated form serde renders a `Uuid` by, the very
+  form a root's dir is named by — and, for a subagent, `parent`); a line
+  that does not parse
+  or a `type` the reader does not know is skipped, so the format grows by
+  gaining types, never by migrating; a turn's whole batch is one write under
+  one process-wide lock; and the resume invariant — a session's history
+  rebuilds from its last `compaction` line's `summary` plus its `message`
+  lines after it. The whole file is written outside any sandbox, so no agent
+  can rewrite its own history.
+- `src/session/compaction.rs` — `Compactor` (a `Session` submodule): an agent hook that, once the last model call
   of a session reached `COMPACTION_THRESHOLD` of `CONTEXT_SIZE`, asks the same model
   to summarize what the model has already seen and sends it onwards as a
   `RequestPatch::history`. A patch reaches only the call it is made for (rig records a
@@ -125,11 +154,12 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   the ask alone (rig folds the ask into the trailing user message, so the transcript's
   own tokens stay a shared prefix); the cut never orphans a tool result from its call. A failed summary is
   logged and retried by the next call over the threshold. `Compaction` is the session's
-  handle on the summary in force: the history a turn ends with (`Compacted::persisted`
-  keeps what the summary does not cover), or, if the turn never reported a final
-  response, the history the next turn starts from; `Compaction::take_notices`
-  also hands each finished summary to the session, which shows it on the channel as
-  `Outgoing::Compacting`. `Session::builder` takes a `DynModel<Completion>` (a model
+  handle on the summary in force: a settled turn ends with the summary applied to its
+  history (`Summary::persisted` keeps what the summary does not cover), a dead one
+  resumes from the summary alone (`Summary::resumed`, and `Compaction::forget_tokens`
+  drops the tokens tallied for the transcript that summary replaced so they cannot
+  summarize the summary); `Compaction::take_notices` hands each finished summary to the
+  session, which shows it on the channel as `Outgoing::Compacting`. `Session::builder` takes a `DynModel<Completion>` (a model
   erased from any concrete one, so the hook runs against rig's `MockCompletionModel`).
 - `src/channels.rs` — `Channel` trait (`recv`/`send`/`end_turn`); a `recv` of `None`
   hangs the channel up — the session ends and hands the channel back to its `serve`;
@@ -189,11 +219,10 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   whose fire time comes first, replaying fire times that came due during earlier
   runs in order — nothing overlaps or is skipped. Each
   run is a fresh `Session` over `Oneshot`, `named` after itself (depth `0`,
-  the config `preamble`, a workspace named after itself); its report is saved to
-  `~/.local/state/johnnie/sessions/<name>/runs/<local ISO8601>.md` — in the
-  job's own dir, beside its workspace, so a run cannot rewrite
-  its own history — an empty
-  report only logs a `warn!`. An unparsable or never-firing cron
+  the config `preamble`, a workspace named after its slug); like any session
+  it archives its transcript — the report is its last assistant message — to
+  the session log itself, so a run saves no file of its own
+  (all of a job's runs share its `sessions/<slug>` dir). An unparsable or never-firing cron
   expression stops the daemon at startup, a failing run just logs.
 - `src/tools.rs` — shared `COMMON_USER_AGENT` and `WEB_CLIENT` (one `reqwest::Client`
   behind a `LazyLock`, built once with `WEB_TIMEOUT` (30s, body read included) and a
@@ -207,7 +236,7 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   keeps its deliberate 30s `getUpdates` long-poll), and the tool registry:
   `ToolName` names every tool the runtime can build from data alone
   (`ToolName::register(server, facts)` adds the concrete tool to a `ToolServer`, baking
-  in the session's `SessionFacts` (id, workspace, model, context size, depth
+  in the session's `SessionFacts` (id, dir, model, context size, depth
   and whole toolset) wherever a tool needs it — rig implements `Tool` for every `PortableTool`,
   so no erasing wrapper is needed). A session's `ToolServer` is assembled
   dynamically from the names it was given.
@@ -221,7 +250,8 @@ via `dotenv`, which walks up from its working directory (runit runs it in
 
 - `run_bash` — run a bash command via `bwrap` in a sandbox: whole filesystem
   read-only, the only writable place is the session's workspace
-  (`~/.local/state/johnnie/sessions/<id>/workspace`, bind-mounted into the sandbox as
+  (the `workspace/` subdir of its dir — `~/.local/state/johnnie/sessions/<id>/workspace`
+  for a root — bind-mounted into the sandbox as
   `/tmp`, which is also the cwd; persists across the whole session and is
   shared with its subagents, see `src/session.rs`), no network,
   cleared env (only `PATH`, `TMPDIR=/tmp`, and the daemon's `HOME`); returns
@@ -232,7 +262,8 @@ via `dotenv`, which walks up from its working directory (runit runs it in
   now (bwrap is its pid namespace's init, so its whole process tree dies) and
   tokio reaps it in the background
 - `spawn_agent` — delegates a task to a full subagent session (own agent, history
-  and compaction, sharing the parent's `run_bash` workspace) served over `Oneshot`, and returns its final
+  and compaction, sharing the parent's dir — its workspace and the root's log)
+  served over `Oneshot`, and returns its final
   report as the tool result; a child's `parent_id` is the spawning session's
   `id`, its own `id` a fresh uuid (uniqueness is the uuid's, so no per-parent
   counter is kept); the caller names the subagent's tools
@@ -276,17 +307,12 @@ via `dotenv`, which walks up from its working directory (runit runs it in
 ## Deployment
 
 - `deploy.sh` — builds in release mode, (re)points `~/.service/johnnie` at
-  `services/johnnie` and `~/.service/johnnie-mitmdump` at
-  `services/johnnie-mitmdump`, links `johnnie-cli` from `target/release` into
-  `~/.local/bin`, and restarts both services via `sv` (the proxy first — the
-  daemon's `provider.base_url` points at it).
-- `services/johnnie/run` — the daemon's runit run script; appends its output to
-  `johnnie.log` beside it (gitignored, like `supervise/`).
-- `services/johnnie-mitmdump/run` — the flow-logging proxy: `mitmdump` in reverse
-  mode on `127.0.0.1:8889` only (`--listen-host`, so neither the model nor the
-  traffic mirror is reachable off this machine), forwarding to llama.cpp's
-  `127.0.0.1:8080` and recording every flow to `dump.mitm` beside it
-  (`-w +dump.mitm`; the dump accumulates unbounded on purpose, nothing rotates it);
-  its text log is `johnnie-mitmdump.log` beside it. Every daemon completion goes
-  through this proxy: while it is down every session and job fails its completions
-  (the retry middleware covers only a brief restart).
+  the repo root (it is itself the service directory now), links `johnnie-cli`
+  from `target/release` into `~/.local/bin`, and restarts the service via `sv`.
+- `run` — the daemon's runit run script, in the repo root (one service, so no
+  `services/` tree); appends the daemon's output to `johnnie.log` beside it
+  (gitignored, like the `supervise/` dir runit creates).
+- The daemon's `provider.base_url` is the completion endpoint it talks to
+  directly (a local `llama.cpp`): the old `johnnie-mitmdump` flow-logging
+  proxy is gone, its dumps superseded by the session log (see
+  `src/session/recorder.rs`).

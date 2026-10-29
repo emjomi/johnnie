@@ -28,10 +28,11 @@ pub enum Outgoing {
 
 pub const TURN_END: &str = "null";
 
-/// The user's home directory: `$HOME`, kept as bytes — every caller only
-/// stats it or passes it to the sandbox, so non-UTF-8 does not matter.
-pub fn home() -> io::Result<OsString> {
-    env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))
+/// The user's home directory: `$HOME`.
+pub fn home() -> io::Result<PathBuf> {
+    Ok(PathBuf::from(
+        env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?,
+    ))
 }
 
 /// The current uid, taken from HOME's owner because std exposes no getuid().
@@ -49,7 +50,7 @@ fn owner_uid() -> io::Result<u32> {
 
 /// The dir an XDG basedir value names: kept only if absolute — per the XDG
 /// spec, an unset, empty or relative value all count as unset.
-fn xdg_dir(value: Option<OsString>) -> Option<PathBuf> {
+pub fn xdg_dir(value: Option<OsString>) -> Option<PathBuf> {
     value
         .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
@@ -67,33 +68,6 @@ pub fn runtime_path() -> io::Result<PathBuf> {
 /// The daemon's socket inside [`runtime_path`].
 pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_path()?.join("johnnie.sock"))
-}
-
-/// The `johnnie/sessions/<id>` dir under `$XDG_STATE_HOME` (else
-/// `$HOME/.local/state`) — it outlives a `/tmp` sweep. Daemon-owned; the
-/// agent writes only inside its [`workspace_path`] subdir.
-pub fn session_path(id: &str) -> io::Result<PathBuf> {
-    let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
-        Some(state) => state,
-        None => PathBuf::from(home()?).join(".local/state"),
-    };
-    Ok(state.join("johnnie").join("sessions").join(id))
-}
-
-/// The `workspace/` subdir of [`session_path`] — the one dir the session's
-/// `run_bash` sandbox writes.
-pub fn workspace_path(id: &str) -> io::Result<PathBuf> {
-    Ok(session_path(id)?.join("workspace"))
-}
-
-/// The daemon's config: `johnnie/config.toml` under `$XDG_CONFIG_HOME`
-/// (else `$HOME/.config`) — config is what the config home is for.
-pub fn config_path() -> io::Result<PathBuf> {
-    let config = match xdg_dir(env::var_os("XDG_CONFIG_HOME")) {
-        Some(config) => config,
-        None => PathBuf::from(home()?).join(".config"),
-    };
-    Ok(config.join("johnnie").join("config.toml"))
 }
 
 #[cfg(test)]

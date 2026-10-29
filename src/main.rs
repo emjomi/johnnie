@@ -1,5 +1,4 @@
 mod channels;
-mod compaction;
 mod config;
 mod jobs;
 mod session;

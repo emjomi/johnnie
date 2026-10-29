@@ -3,7 +3,11 @@ pub mod spawn_agent;
 pub mod web_fetch;
 pub mod web_search;
 
-use std::{path::Path, sync::LazyLock, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use rig::{
     DynModel,
@@ -20,6 +24,14 @@ pub const TOOL_OUTPUT_LIMIT: usize = 8_000;
 const WEB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The whole-request timeout, body read included.
 const WEB_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(WEB_CONNECT_TIMEOUT)
+        .timeout(WEB_TIMEOUT)
+        .build()
+        .expect("`WEB_CLIENT` is built from statically valid settings")
+});
 
 /// What a web tool answers a timed-out request with, `None` for every other
 /// error: a connect timeout is the only error that is a connect failure and a
@@ -42,7 +54,9 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
 pub struct SessionFacts<'a> {
     /// the session's own id: `spawn_agent` hands it to its children as their parent
     pub id: Uuid,
-    pub workspace: &'a Path,
+    /// the session's dir: `run_bash` works in its `workspace/` subdir,
+    /// `spawn_agent` hands the dir itself to its children
+    pub dir: &'a Path,
     pub model: &'a DynModel<Completion>,
     pub context_size: u64,
     pub depth: usize,
@@ -50,13 +64,11 @@ pub struct SessionFacts<'a> {
     pub toolset: &'a [ToolName],
 }
 
-pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(WEB_CONNECT_TIMEOUT)
-        .timeout(WEB_TIMEOUT)
-        .build()
-        .expect("`WEB_CLIENT` is built from statically valid settings")
-});
+impl SessionFacts<'_> {
+    fn workspace(&self) -> PathBuf {
+        self.dir.join("workspace")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -90,17 +102,10 @@ impl ToolName {
     /// the tools that need them.
     pub fn register(self, server: ToolServer, facts: &SessionFacts) -> ToolServer {
         match self {
-            Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace.to_path_buf())),
+            Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace())),
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),
-            Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(
-                facts.id,
-                facts.model.clone(),
-                facts.context_size,
-                facts.workspace.to_path_buf(),
-                facts.toolset.to_vec(),
-                facts.depth,
-            )),
+            Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(facts)),
         }
     }
 }
@@ -137,7 +142,7 @@ mod tests {
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let facts = super::SessionFacts {
             id: Uuid::nil(),
-            workspace: std::path::Path::new("/tmp"),
+            dir: std::path::Path::new("/tmp"),
             model: &model,
             context_size: 10_000,
             depth: 0,

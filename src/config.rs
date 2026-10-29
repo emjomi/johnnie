@@ -1,11 +1,21 @@
-use std::{collections::HashSet, fs};
+use std::{collections::HashSet, env, fs, io, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use croner::Cron;
-use johnnie::config_path;
+use johnnie::{home, xdg_dir};
 use serde::Deserialize;
 
 use crate::tools::ToolName;
+
+/// The daemon's config: `johnnie/config.toml` under `$XDG_CONFIG_HOME`
+/// (else `$HOME/.config`) — config is what the config home is for.
+pub fn config_path() -> io::Result<PathBuf> {
+    let config = match xdg_dir(env::var_os("XDG_CONFIG_HOME")) {
+        Some(config) => config,
+        None => home()?.join(".config"),
+    };
+    Ok(config.join("johnnie").join("config.toml"))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +92,7 @@ impl Config {
         );
         let mut names = HashSet::new();
         for job in &self.jobs {
-            // the name doubles as the workspace dir under the sessions root,
+            // the name doubles as the session dir under the sessions root,
             // so it must be a slug carrying no path syntax
             ensure!(
                 !job.name.is_empty()

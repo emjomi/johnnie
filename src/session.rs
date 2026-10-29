@@ -1,8 +1,12 @@
-use std::{io, path::PathBuf};
+mod compaction;
+mod recorder;
+
+use std::{env, io, path::PathBuf};
 
 use anyhow::Result;
 use futures::StreamExt;
-use johnnie::{Outgoing, workspace_path};
+use jiff::Zoned;
+use johnnie::{Outgoing, home, xdg_dir};
 use rig::{
     DynModel,
     agent::{Agent, AgentBuilder},
@@ -17,19 +21,32 @@ use uuid::Uuid;
 
 use crate::{
     channels::Channel,
-    compaction::{Compaction, Compactor},
     tools::{SessionFacts, ToolName},
 };
+use compaction::{Compaction, Compactor, Summary};
 
 const MAX_TURNS: usize = 1000;
 
-/// One conversation over a channel: a dedicated agent, message history, and a
-/// `run_bash` workspace (the sandbox's `/tmp`). Nothing ever deletes it.
-/// Its `id` and `parent_id` (the session that spawned it) — its place in the
-/// delegation tree — are for the logs alone.
+/// The dir named by `name` under the sessions root — a root session's or a
+/// job's dir; its whole delegation tree lives there, so a job's runs share
+/// it by its slug.
+pub fn session_path(name: &str) -> io::Result<PathBuf> {
+    let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
+        Some(state) => state,
+        None => home()?.join(".local/state"),
+    };
+    Ok(state.join("johnnie").join("sessions").join(name))
+}
+
+/// One conversation over a channel: a dedicated agent, message history, and
+/// its dir — which holds its `transcript.jsonl` log and the `run_bash`
+/// workspace (the sandbox's `/tmp`). A subagent's dir is its parent's, so a
+/// whole delegation tree logs to its root's one file; nothing ever deletes
+/// a dir.
 pub struct Session<C: Channel> {
     id: Uuid,
     parent_id: Option<Uuid>,
+    dir: PathBuf,
     agent: Agent,
     channel: C,
     history: Vec<Message>,
@@ -48,38 +65,24 @@ pub struct SessionBuilder<C: Channel> {
 }
 
 impl<C: Channel> SessionBuilder<C> {
-    /// A root session: fresh id, no parent, workspace derived from the id,
-    /// depth 0.
     pub fn root(self) -> Result<Session<C>> {
-        self.bake(None, 0, |id| workspace_path(&id.simple().to_string()))
+        let id = Uuid::now_v7();
+        Ok(self.bake(id, None, 0, session_path(&id.to_string())?))
     }
 
-    /// A job: fresh id with no parent, workspace dir named after its slug,
-    /// depth 0. The name doubles as a path component under the sessions
-    /// root, so the config refuses anything that is not a slug.
+    /// A job: every run of it shares the one dir and log named after its
+    /// slug, which the config guarantees is a safe path component.
     pub fn named(self, name: &str) -> Result<Session<C>> {
-        self.bake(None, 0, |_| workspace_path(name))
+        Ok(self.bake(Uuid::now_v7(), None, 0, session_path(name)?))
     }
 
     /// A subagent: fresh id, `parent_id` — the spawning session's,
-    /// workspace — the parent's, depth — `parent_depth + 1`.
-    pub fn spawned_by(
-        self,
-        parent_id: Uuid,
-        parent_depth: usize,
-        workspace: PathBuf,
-    ) -> Result<Session<C>> {
-        self.bake(Some(parent_id), parent_depth + 1, |_| Ok(workspace))
+    /// dir — the parent's (and so its root's), depth — `parent_depth + 1`.
+    pub fn spawned_by(self, parent_id: Uuid, parent_depth: usize, dir: PathBuf) -> Session<C> {
+        self.bake(Uuid::now_v7(), Some(parent_id), parent_depth + 1, dir)
     }
 
-    /// The origin methods' shared tail: only here an id is minted — fresh
-    /// for every session, and its workspace comes from `workspace`.
-    fn bake(
-        self,
-        parent_id: Option<Uuid>,
-        depth: usize,
-        workspace: impl FnOnce(Uuid) -> io::Result<PathBuf>,
-    ) -> Result<Session<C>> {
+    fn bake(self, id: Uuid, parent_id: Option<Uuid>, depth: usize, dir: PathBuf) -> Session<C> {
         let Self {
             channel,
             preamble,
@@ -87,14 +90,12 @@ impl<C: Channel> SessionBuilder<C> {
             context_size,
             tools,
         } = self;
-        let id = Uuid::new_v4();
-        let workspace = workspace(id)?;
         // the tool server is assembled by hand so the agent's own registry is
         // the single source of its tool definitions: the summary request keeps
         // the agent's prefix to stay a cheap prefill
         let facts = SessionFacts {
             id,
-            workspace: &workspace,
+            dir: &dir,
             model: &model,
             context_size,
             depth,
@@ -120,19 +121,19 @@ impl<C: Channel> SessionBuilder<C> {
             .add_hook(compactor)
             .build();
 
-        Ok(Session {
+        Session {
             id,
             parent_id,
+            dir,
             agent,
             channel,
             history: Vec::new(),
             compaction,
-        })
+        }
     }
 }
 
 impl<C: Channel> Session<C> {
-    /// Starts a `Session`.
     pub fn builder(
         channel: C,
         preamble: &str,
@@ -167,74 +168,126 @@ impl<C: Channel> Session<C> {
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {
-        if let Some(history) = self.compaction.stale_history() {
-            self.history = history;
-        }
+        // both the turn's archive and its settled history count from here
+        let input_len = self.history.len();
 
         let mut stream = self.agent.prompt(text).history(&self.history).stream();
+        // `failure` is what killed the turn (its stream or an undeliverable
+        // send) and becomes the `turn_failed` line; `delivery` is that send
+        // error, returned to `serve` only once the turn is archived
+        let mut run = None;
+        let mut failure = None;
+        let mut delivery = None;
         while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(event))) => match event {
-                    StreamEvent::Text { text, .. } => {
-                        self.channel.send(Outgoing::Text(text)).await?;
-                    }
-                    StreamEvent::Reasoning { text, .. } => {
-                        self.channel.send(Outgoing::Reasoning(text)).await?;
-                    }
-                    _ => {}
-                },
-                Ok(MultiTurnStreamItem::ToolCall { tool_call }) => {
-                    // a malformed call keeps its raw text; show it, not the part rig parsed
-                    let args = tool_call
-                        .function
-                        .invalid_arguments
-                        .clone()
-                        .unwrap_or_else(|| tool_call.function.arguments_value().to_string());
-                    self.channel
-                        .send(Outgoing::ToolCall {
-                            id: tool_call.id.to_string(),
-                            name: tool_call.function.name.to_string(),
-                            args,
-                        })
-                        .await?;
-                }
-                Ok(MultiTurnStreamItem::ToolResult { tool_result }) => {
-                    let output = tool_result
-                        .content
-                        .iter()
-                        .map(|item| match item {
-                            ToolResultContent::Text(text) => text.text.clone(),
-                            ToolResultContent::Json { value } => value.to_string(),
-                            _ => String::new(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.channel
-                        .send(Outgoing::ToolResult {
-                            id: tool_result.call.to_string(),
-                            output,
-                        })
-                        .await?;
-                }
+            // the turn's last call may have summarized *and* errored: take
+            // the notices on every item, whatever it turns out to be
+            let notices = self.compaction.take_notices();
+            let event = match item {
                 Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    let run = response.messages;
-                    if let Some(compacted) = self.compaction.take() {
-                        self.history = compacted.persisted(self.history.len(), run);
-                    } else {
-                        self.history.extend(run);
-                    }
+                    run = Some(response.messages);
+                    None
                 }
-                Err(err) => warn!("turn failed ({err:#})"),
-                _ => {}
+                // rig yields nothing after an error item; it ends the turn
+                // only once that call's notices (if any) have gone out
+                Err(err) => {
+                    warn!("turn failed ({err:#})");
+                    failure = Some(err.to_string());
+                    None
+                }
+                Ok(item) => outgoing(item),
+            };
+            for event in event
+                .into_iter()
+                .chain(notices.into_iter().map(Outgoing::Compacting))
+            {
+                if let Err(err) = self.channel.send(event).await {
+                    warn!("turn could not be delivered ({err:#})");
+                    // a stream error outranks this one as the turn's cause
+                    failure.get_or_insert_with(|| err.to_string());
+                    delivery = Some(err);
+                    break;
+                }
             }
-
-            // a summary the hook made along the way goes to the channel,
-            // rendered where in the turn it happened
-            for summary in self.compaction.take_notices() {
-                self.channel.send(Outgoing::Compacting(summary)).await?;
+            if failure.is_some() {
+                break;
             }
         }
-        Ok(())
+
+        // archived before the history settles, so the two always say the
+        // same thing
+        let in_force = self.compaction.take();
+        let source = recorder::Source {
+            timestamp: Zoned::now(),
+            session: self.id,
+            parent: self.parent_id,
+        };
+        let entries = recorder::batch(
+            &source,
+            run.as_deref(),
+            in_force.as_ref().map_or(0, |c| c.cut_in_run(input_len)),
+            in_force.as_ref().map(Summary::text),
+            failure.as_deref(),
+        );
+        // a log that cannot be written must never cost the session its turn
+        let transcript = self.transcript();
+        if let Err(err) = recorder::record(&transcript, &entries).await {
+            warn!("turn not archived to {} ({err:#})", transcript.display());
+        }
+        match (run, in_force) {
+            (Some(run), Some(in_force)) => self.history = in_force.persisted(input_len, run),
+            (Some(run), None) => self.history.extend(run),
+            // a dead turn leaves rig reported nothing but its summary, so
+            // that summary becomes the history the next turn starts from; its
+            // tallied tokens belonged to the transcript the summary replaced
+            (None, Some(in_force)) => {
+                self.history = in_force.resumed();
+                self.compaction.forget_tokens();
+            }
+            (None, None) => {}
+        }
+
+        delivery.map_or(Ok(()), Err)
+    }
+
+    fn transcript(&self) -> PathBuf {
+        self.dir.join("transcript.jsonl")
+    }
+}
+
+/// The streamed item as the channel sees it: a malformed call keeps its raw
+/// text, and the channel shows that, not the part rig parsed.
+fn outgoing(item: MultiTurnStreamItem) -> Option<Outgoing> {
+    match item {
+        MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+            text, ..
+        })) => Some(Outgoing::Text(text)),
+        MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
+            text,
+            ..
+        })) => Some(Outgoing::Reasoning(text)),
+        MultiTurnStreamItem::ToolCall { tool_call } => Some(Outgoing::ToolCall {
+            id: tool_call.id.to_string(),
+            name: tool_call.function.name.to_string(),
+            args: tool_call
+                .function
+                .invalid_arguments
+                .clone()
+                .unwrap_or_else(|| tool_call.function.arguments_value().to_string()),
+        }),
+        MultiTurnStreamItem::ToolResult { tool_result } => Some(Outgoing::ToolResult {
+            id: tool_result.call.to_string(),
+            output: tool_result
+                .content
+                .iter()
+                .map(|item| match item {
+                    ToolResultContent::Text(text) => text.text.clone(),
+                    ToolResultContent::Json { value } => value.to_string(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }),
+        _ => None,
     }
 }
 
@@ -248,12 +301,12 @@ mod tests {
 
     /// A channel that delivers its prompt once and records everything sent to it.
     #[derive(Default)]
-    struct Recorder {
+    struct Probe {
         prompt: Option<String>,
         events: Vec<Outgoing>,
     }
 
-    impl Channel for Recorder {
+    impl Channel for Probe {
         async fn recv(&mut self) -> Result<Option<String>> {
             Ok(self.prompt.take())
         }
@@ -270,8 +323,14 @@ mod tests {
 
     /// The tool runs as `spawn_agent` over its own `Oneshot`: the subagent
     /// consumes the scripted turn between the call and the parent's answer.
+    /// The session is `spawned_by` after a temp dir rather than `root()`ed:
+    /// like any session it archives its transcript, and mock turns must not
+    /// reach the real session archive.
     #[tokio::test]
     async fn a_tool_call_and_its_result_reach_the_channel() {
+        // pid-suffixed: a parallel test run (or another user's) must not clash
+        let dir = std::env::temp_dir().join(format!("johnnie-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let model = MockCompletionModel::from_stream_turns(vec![
             vec![
                 MockStreamEvent::tool_call(
@@ -292,7 +351,7 @@ mod tests {
         ])
         .erase();
         let session = Session::builder(
-            Recorder {
+            Probe {
                 prompt: Some("go".into()),
                 ..Default::default()
             },
@@ -301,10 +360,20 @@ mod tests {
             10_000,
             [ToolName::SpawnAgent],
         )
-        .root()
-        .expect("a root session from a mock model");
+        .spawned_by(Uuid::nil(), 0, dir.clone());
 
         let channel = session.serve().await.expect("the turn settles");
+        let transcript = std::fs::read_to_string(dir.join("transcript.jsonl"))
+            .expect("the turn archived its transcript to the session's dir");
+        assert!(
+            transcript.contains("\"type\":\"message\"")
+                && transcript.contains("\"go\"")
+                && transcript.contains("\"parent\"")
+                && transcript.contains("sub done"),
+            "the whole tree — the root's turn and its subagent's — logs to \
+             the root's one file: {transcript}"
+        );
+        std::fs::remove_dir_all(&dir).expect("the test's transcript dir is removable");
 
         let [
             Outgoing::ToolCall { id, name, .. },

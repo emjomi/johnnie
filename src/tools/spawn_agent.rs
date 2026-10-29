@@ -8,7 +8,11 @@ use rig::{
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::{channels::oneshot::Oneshot, session::Session, tools::ToolName};
+use crate::{
+    channels::oneshot::Oneshot,
+    session::Session,
+    tools::{SessionFacts, ToolName},
+};
 
 /// How many generations of subagents a chain may reach; a session at this
 /// depth has lost enough of the original task to stop delegating.
@@ -26,35 +30,30 @@ pub struct SpawnAgentArgs {
 }
 
 /// Delegates the task to a fresh subagent session and returns its final
-/// report; the subagent shares this session's `run_bash` workspace.
+/// report; the subagent shares this session's dir — its `run_bash`
+/// workspace and the root's session log both live there.
 pub struct SpawnAgent {
     /// The owning session's id: what the children it spawns record as
     /// their `parent_id`.
     parent_id: Uuid,
     model: DynModel<Completion>,
     context_size: u64,
-    workspace: PathBuf,
+    /// The owning session's dir, handed to the child as its own.
+    dir: PathBuf,
     depth: usize,
     /// The caller's toolset: a subagent may only be given a subset of it.
     toolset: Vec<ToolName>,
 }
 
 impl SpawnAgent {
-    pub fn new(
-        parent_id: Uuid,
-        model: DynModel<Completion>,
-        context_size: u64,
-        workspace: PathBuf,
-        toolset: Vec<ToolName>,
-        depth: usize,
-    ) -> Self {
+    pub fn new(facts: &SessionFacts) -> Self {
         Self {
-            parent_id,
-            model,
-            context_size,
-            workspace,
-            toolset,
-            depth,
+            parent_id: facts.id,
+            model: facts.model.clone(),
+            context_size: facts.context_size,
+            dir: facts.dir.to_path_buf(),
+            depth: facts.depth,
+            toolset: facts.toolset.to_vec(),
         }
     }
 }
@@ -126,10 +125,7 @@ impl PortableTool for SpawnAgent {
             self.context_size,
             args.tools,
         )
-        .spawned_by(self.parent_id, self.depth, self.workspace.clone())
-        .map_err(|err| {
-            ToolExecutionError::other(format!("The subagent could not start ({err:#})."))
-        })?;
+        .spawned_by(self.parent_id, self.depth, self.dir.clone());
 
         // a separate task: a panic must not reach the caller's session; and a
         // dropped JoinSet aborts its unfinished tasks, so dropping the call
@@ -163,24 +159,39 @@ mod tests {
 
     use super::*;
 
+    /// The dir of the test named `name`, pid-suffixed so a parallel test run
+    /// (or another user's) must not clash.
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("johnnie-spawn-test-{name}-{}", std::process::id()))
+    }
+
     fn subagent(
+        name: &str,
         turns: Vec<Vec<MockStreamEvent>>,
         toolset: Vec<ToolName>,
         depth: usize,
     ) -> SpawnAgent {
-        SpawnAgent::new(
-            Uuid::nil(),
-            MockCompletionModel::from_stream_turns(turns).erase(),
-            10_000,
-            PathBuf::from("/test"),
-            toolset,
+        let model = MockCompletionModel::from_stream_turns(turns).erase();
+        SpawnAgent::new(&SessionFacts {
+            id: Uuid::nil(),
+            dir: &test_dir(name),
+            model: &model,
+            context_size: 10_000,
             depth,
-        )
+            toolset: &toolset,
+        })
+    }
+
+    fn transcript_of(name: &str) -> String {
+        std::fs::read_to_string(test_dir(name).join("transcript.jsonl"))
+            .expect("the subagent archived its transcript to the session's dir")
     }
 
     #[tokio::test]
     async fn returns_the_subagents_final_report() {
+        let _ = std::fs::remove_dir_all(test_dir("report"));
         let agent = subagent(
+            "report",
             vec![vec![
                 MockStreamEvent::text("working"),
                 MockStreamEvent::text(" done"),
@@ -194,11 +205,21 @@ mod tests {
             tools: Vec::new(),
         };
         assert_eq!(agent.call(args).await.unwrap(), "working done");
+        let transcript = transcript_of("report");
+        assert!(
+            transcript.contains("\"type\":\"message\"")
+                && transcript.contains("do the thing")
+                && transcript.contains("working done")
+                && transcript.contains("\"parent\""),
+            "the subagent's settled turn is archived, as its parent's child: \
+             {transcript}"
+        );
+        std::fs::remove_dir_all(test_dir("report")).expect("the test's dir is removable");
     }
 
     #[tokio::test]
     async fn a_blank_prompt_is_refused_without_a_subagent() {
-        let agent = subagent(Vec::new(), ToolName::ALL.to_vec(), 0);
+        let agent = subagent("blank", Vec::new(), ToolName::ALL.to_vec(), 0);
         let args = SpawnAgentArgs {
             prompt: " \n ".into(),
             tools: Vec::new(),
@@ -213,7 +234,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_subagent_at_the_maximum_depth_is_not_spawned() {
-        let agent = subagent(Vec::new(), ToolName::ALL.to_vec(), MAX_SUBAGENT_DEPTH);
+        let agent = subagent(
+            "depth",
+            Vec::new(),
+            ToolName::ALL.to_vec(),
+            MAX_SUBAGENT_DEPTH,
+        );
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: Vec::new(),
@@ -228,7 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_the_parent_lacks_is_refused_without_a_subagent() {
-        let agent = subagent(Vec::new(), vec![ToolName::WebSearch], 0);
+        let agent = subagent("tools", Vec::new(), vec![ToolName::WebSearch], 0);
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: vec![ToolName::RunBash],
@@ -252,6 +278,7 @@ mod tests {
     #[test]
     fn the_tools_parameter_offers_only_the_parents_own_tools() {
         let agent = subagent(
+            "schema",
             Vec::new(),
             vec![ToolName::WebSearch, ToolName::SpawnAgent],
             0,
@@ -264,9 +291,13 @@ mod tests {
         );
     }
 
+    /// A subagent with nothing to report still serves a real turn, so its
+    /// session archives its transcript just like any other.
     #[tokio::test]
     async fn a_silent_subagent_reports_nothing() {
+        let _ = std::fs::remove_dir_all(test_dir("silent"));
         let agent = subagent(
+            "silent",
             vec![vec![MockStreamEvent::final_response_with_default_usage()]],
             ToolName::ALL.to_vec(),
             0,
@@ -279,5 +310,10 @@ mod tests {
             agent.call(args).await.unwrap(),
             "The subagent finished without a final report."
         );
+        assert!(
+            transcript_of("silent").contains("do the thing"),
+            "a silent turn's prompt still reaches the log"
+        );
+        std::fs::remove_dir_all(test_dir("silent")).expect("the test's dir is removable");
     }
 }
