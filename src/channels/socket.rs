@@ -11,9 +11,6 @@ use johnnie::{Outgoing, TURN_END, runtime_path, socket_path};
 
 use super::Channel;
 
-/// Binds the daemon socket (see [`bind`]) and accepts connections forever,
-/// running `make_session` in one task per connection; session errors are
-/// logged except client hangups. Only a bind failure returns `Err`.
 pub async fn serve<F, Fut>(make_session: F) -> Result<()>
 where
     F: Fn(Socket) -> Fut + Send + 'static,
@@ -40,8 +37,6 @@ where
     }
 }
 
-/// Binds [`socket_path`] with mode 0600 in the runtime dir, creating that
-/// dir if missing; refuses to displace a live listener.
 async fn bind() -> Result<UnixListener> {
     let dir = runtime_path()?;
     fs::create_dir_all(&dir).with_context(|| format!("create runtime dir {}", dir.display()))?;
@@ -62,7 +57,7 @@ async fn bind() -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// A client disconnecting mid-turn is expected, not a channel failure.
+// a client hanging up mid-turn is expected, not a channel failure
 fn is_disconnect(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<io::Error>().is_some_and(|err| {
@@ -91,7 +86,7 @@ impl Channel for Socket {
         loop {
             let mut line = String::new();
             if self.stream.read_line(&mut line).await? == 0 {
-                return Ok(None); // EOF
+                return Ok(None);
             }
             let text = line.trim().to_string();
             if !text.is_empty() {

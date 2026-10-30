@@ -7,8 +7,6 @@ use serde::Deserialize;
 
 use crate::tools::ToolName;
 
-/// The daemon's config: `johnnie/config.toml` under `$XDG_CONFIG_HOME`
-/// (else `$HOME/.config`) — config is what the config home is for.
 pub fn config_path() -> io::Result<PathBuf> {
     let config = match xdg_dir(env::var_os("XDG_CONFIG_HOME")) {
         Some(config) => config,
@@ -85,15 +83,14 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        // a zero threshold would ask the model to summarize before every call
+        // a zero context size would ask the model to summarize before every call
         ensure!(
             self.provider.model.context_size > 0,
             "model.context_size must be positive"
         );
         let mut names = HashSet::new();
         for job in &self.jobs {
-            // the name doubles as the session dir under the sessions root,
-            // so it must be a slug carrying no path syntax
+            // the name doubles as the session dir name, so it must carry no path syntax
             ensure!(
                 !job.name.is_empty()
                     && job

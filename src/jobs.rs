@@ -8,9 +8,6 @@ use tracing::{info, warn};
 
 use crate::{channels::oneshot::Oneshot, config::Job, session::Session};
 
-/// Runs the config's jobs sequentially by fire time, replaying the fire times
-/// due during a run instead of skipping them. A never-firing expression is
-/// fatal at startup; a failing run is only logged. Never returns.
 pub async fn serve(
     jobs: Vec<Job>,
     model: DynModel<Completion>,
@@ -18,11 +15,11 @@ pub async fn serve(
     preamble: String,
 ) -> Result<()> {
     if jobs.is_empty() {
-        // stay alive like the other channels: a returning task would take the daemon down
+        // never return, as a task ending would take the daemon down (see `main`)
         return pending::<Result<()>>().await;
     }
 
-    // inclusive: a fire time exactly at startup is still due
+    // inclusive, so a fire time exactly at startup is still due
     let mut next_fire: Vec<Zoned> = jobs
         .iter()
         .map(|job| {
@@ -51,7 +48,7 @@ pub async fn serve(
         if let Err(err) = run(job, &model, context_size, &preamble).await {
             warn!("job {} failed ({err:#})", job.name);
         }
-        // exclusive: inclusive would return the fired time right back and spin
+        // exclusive, as inclusive would return the fired time right back and spin
         next_fire[index] = job
             .cron
             .find_next_occurrence(&fire, false)
@@ -59,9 +56,6 @@ pub async fn serve(
     }
 }
 
-/// One job run: a fresh headless session over `Oneshot`; like any session it
-/// archives its own transcript, so a run saves no file of its own.
-/// The `job run` span names the job, so its logs below never repeat it.
 #[tracing::instrument(name = "job run", skip_all, fields(job = %job.name))]
 async fn run(
     job: &Job,
@@ -103,7 +97,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cron_that_never_fires_stops_the_scheduler() {
-        // every February 30th: parsable, but there is no next fire time
+        // every February 30th — parsable, but there is no next fire time
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let err = serve(vec![job("0 0 0 30 2 *")], model, 10_000, String::new())

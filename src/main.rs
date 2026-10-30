@@ -51,8 +51,7 @@ async fn main() -> Result<()> {
     let client = OpenAIConfig::new(config.provider.api_key)
         .with_base_url(config.provider.base_url)
         .connect(ReqwestMiddlewareClient::from(http_client));
-    // `chat` pins the Chat Completions wire the OpenAI-compatible endpoints
-    // this runs against expect, whatever the dialect's default completion route
+    // `chat` pins the Chat Completions wire the OpenAI-compatible endpoints here expect
     let model = client.chat(config.provider.model.name).erase();
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -101,7 +100,7 @@ async fn main() -> Result<()> {
         info!("socket channel is disabled");
     }
 
-    // the daemon ends with the first task that ends; dropping the set aborts the rest
+    // the daemon ends with the first task that ends, and dropping the set aborts the rest
     tasks
         .join_next()
         .await

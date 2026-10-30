@@ -3,14 +3,12 @@ use johnnie::Outgoing;
 
 use super::Channel;
 
-/// Headless one-turn channel: delivers the task once, captures the turn's
-/// final text segment in [`Oneshot::report`]. Only tool activity starts a new
-/// segment; reasoning and compaction flow over the report without resetting
-/// it (reasoning can stream after its text, and is not part of it).
+// headless one-turn channel — delivers the task once and captures the turn's
+// final text segment in `report`. Only tool activity starts a new segment,
+// because reasoning can stream after the final text and must not reset the
+// capture
 pub struct Oneshot {
     prompt: Option<String>,
-    /// The captured report; readable once `Session::serve` hands the channel
-    /// back.
     pub report: String,
 }
 

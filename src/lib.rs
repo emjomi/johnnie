@@ -13,13 +13,11 @@ pub enum Outgoing {
     Reasoning(String),
     Text(String),
     ToolCall {
-        /// The call's id: its [`Outgoing::ToolResult`] carries the same one.
         id: String,
         name: String,
         args: String,
     },
     ToolResult {
-        /// The id of the [`Outgoing::ToolCall`] this is the result of.
         id: String,
         output: String,
     },
@@ -28,14 +26,13 @@ pub enum Outgoing {
 
 pub const TURN_END: &str = "null";
 
-/// The user's home directory: `$HOME`.
 pub fn home() -> io::Result<PathBuf> {
     Ok(PathBuf::from(
         env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?,
     ))
 }
 
-/// The current uid, taken from HOME's owner because std exposes no getuid().
+// std exposes no getuid(), so the uid comes from HOME's owner.
 fn owner_uid() -> io::Result<u32> {
     let home = home()?;
     Ok(fs::metadata(&home)
@@ -48,16 +45,13 @@ fn owner_uid() -> io::Result<u32> {
         .uid())
 }
 
-/// The dir an XDG basedir value names: kept only if absolute — per the XDG
-/// spec, an unset, empty or relative value all count as unset.
+// per the XDG spec an unset, empty or relative value all count as unset
 pub fn xdg_dir(value: Option<OsString>) -> Option<PathBuf> {
     value
         .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
 }
 
-/// The user's XDG runtime dir: `$XDG_RUNTIME_DIR`, else `/run/user/<uid>` —
-/// normally created 0700 by logind.
 pub fn runtime_path() -> io::Result<PathBuf> {
     Ok(match xdg_dir(env::var_os("XDG_RUNTIME_DIR")) {
         Some(dir) => dir,
@@ -65,7 +59,6 @@ pub fn runtime_path() -> io::Result<PathBuf> {
     })
 }
 
-/// The daemon's socket inside [`runtime_path`].
 pub fn socket_path() -> io::Result<PathBuf> {
     Ok(runtime_path()?.join("johnnie.sock"))
 }
@@ -76,7 +69,6 @@ mod tests {
 
     #[test]
     fn xdg_dir_keeps_only_an_absolute_value() {
-        // per the XDG spec, unset, empty and relative values all count as unset
         assert_eq!(
             xdg_dir(Some("/state".into())),
             Some(PathBuf::from("/state"))

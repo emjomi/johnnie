@@ -7,7 +7,6 @@ use super::TOOL_OUTPUT_LIMIT;
 
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// A `run_bash` command is killed once it has run for this long.
 const RUN_BASH_TIMEOUT: Duration = Duration::from_mins(10);
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -16,7 +15,6 @@ pub struct RunBashArgs {
     command: String,
 }
 
-/// Runs bash in a sandbox whose writable `/tmp` is the session's workspace dir.
 pub struct RunBash {
     workspace: PathBuf,
 }
@@ -73,9 +71,9 @@ impl PortableTool for RunBash {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Dropping the child (on timeout, or if this tool call is cancelled)
-            // SIGKILLs it now and reaps it in the background; the sandbox is its
-            // pid namespace's init, so everything it spawned dies with it.
+            // dropping the child (a timeout, or a dropped tool call) SIGKILLs it,
+            // and bwrap is its pid namespace's init, so the whole process tree
+            // dies with it
             .kill_on_drop(true)
             .spawn()?;
 

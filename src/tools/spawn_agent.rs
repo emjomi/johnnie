@@ -14,8 +14,8 @@ use crate::{
     tools::{SessionFacts, ToolName},
 };
 
-/// How many generations of subagents a chain may reach; a session at this
-/// depth has lost enough of the original task to stop delegating.
+// a session this many generations down has lost enough of the original task
+// to stop delegating
 const MAX_SUBAGENT_DEPTH: usize = 3;
 
 const SUBAGENT_PREAMBLE: &str = "You are a subagent working on one delegated task: the task text is all you get, your final message all the caller ever sees. Decide sensible defaults on anything ambiguous and finish with a self-contained report — findings, decisions, follow-ups.";
@@ -29,19 +29,12 @@ pub struct SpawnAgentArgs {
     tools: Vec<ToolName>,
 }
 
-/// Delegates the task to a fresh subagent session and returns its final
-/// report; the subagent shares this session's dir — its `run_bash`
-/// workspace and the root's session log both live there.
 pub struct SpawnAgent {
-    /// The owning session's id: what the children it spawns record as
-    /// their `parent_id`.
     parent_id: Uuid,
     model: DynModel<Completion>,
     context_size: u64,
-    /// The owning session's dir, handed to the child as its own.
     dir: PathBuf,
     depth: usize,
-    /// The caller's toolset: a subagent may only be given a subset of it.
     toolset: Vec<ToolName>,
 }
 
@@ -63,8 +56,8 @@ impl PortableTool for SpawnAgent {
 
     type Args = SpawnAgentArgs;
     type Output = String;
-    // the default map_error passes a ToolExecutionError through to the model
-    // verbatim, and every message here is guidance
+    // rig's default map_error hands a ToolExecutionError to the model verbatim,
+    // and every message here is guidance for it
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
@@ -78,7 +71,8 @@ impl PortableTool for SpawnAgent {
     fn parameters(&self) -> serde_json::Value {
         let mut schema =
             serde_json::to_value(schemars::schema_for!(SpawnAgentArgs)).expect("invalid schema");
-        // the model sees only its own tools to delegate, never the whole registry
+        // narrow the inlined enum to the caller's own tools, as the model may not
+        // delegate what it does not have
         let items = schema["properties"]["tools"]["items"]
             .as_object_mut()
             .expect("schemars inlines the `ToolName` enum into `tools.items`");
@@ -127,9 +121,8 @@ impl PortableTool for SpawnAgent {
         )
         .spawned_by(self.parent_id, self.depth, self.dir.clone());
 
-        // a separate task: a panic must not reach the caller's session; and a
-        // dropped JoinSet aborts its unfinished tasks, so dropping the call
-        // drops a subagent nobody waits for anymore
+        // a separate task, so a panic cannot reach the caller's session and a
+        // dropped JoinSet aborts the subagent nobody waits for anymore
         let mut tasks = JoinSet::new();
         tasks.spawn(async move { session.serve().await });
         let channel = tasks
@@ -159,8 +152,7 @@ mod tests {
 
     use super::*;
 
-    /// The dir of the test named `name`, pid-suffixed so a parallel test run
-    /// (or another user's) must not clash.
+    // pid-suffixed so parallel test runs cannot clash
     fn test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("johnnie-spawn-test-{name}-{}", std::process::id()))
     }
@@ -291,8 +283,6 @@ mod tests {
         );
     }
 
-    /// A subagent with nothing to report still serves a real turn, so its
-    /// session archives its transcript just like any other.
     #[tokio::test]
     async fn a_silent_subagent_reports_nothing() {
         let _ = std::fs::remove_dir_all(test_dir("silent"));

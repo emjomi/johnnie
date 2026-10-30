@@ -22,7 +22,6 @@ pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) A
 pub const TOOL_OUTPUT_LIMIT: usize = 8_000;
 
 const WEB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The whole-request timeout, body read included.
 const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -33,9 +32,9 @@ pub static WEB_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("`WEB_CLIENT` is built from statically valid settings")
 });
 
-/// What a web tool answers a timed-out request with, `None` for every other
-/// error: a connect timeout is the only error that is a connect failure and a
-/// timeout at once.
+// a timed-out web request becomes this `Ok` answer, `None` for every other
+// error; a connect timeout is reqwest's only error that is a connect failure
+// and a timeout at once
 pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
     match err {
         err if err.is_connect() && err.is_timeout() => Some(format!(
@@ -50,17 +49,12 @@ pub fn web_timeout_message(err: &reqwest::Error) -> Option<String> {
     }
 }
 
-/// The session's facts `ToolName::register` bakes into the tools that need them.
 pub struct SessionFacts<'a> {
-    /// the session's own id: `spawn_agent` hands it to its children as their parent
     pub id: Uuid,
-    /// the session's dir: `run_bash` works in its `workspace/` subdir,
-    /// `spawn_agent` hands the dir itself to its children
     pub dir: &'a Path,
     pub model: &'a DynModel<Completion>,
     pub context_size: u64,
     pub depth: usize,
-    /// the session's whole toolset: a tool may never act beyond it
     pub toolset: &'a [ToolName],
 }
 
@@ -88,7 +82,6 @@ impl ToolName {
         Self::SpawnAgent,
     ];
 
-    /// The wire name of the tool this name builds.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunBash => run_bash::RunBash::NAME,
@@ -98,8 +91,6 @@ impl ToolName {
         }
     }
 
-    /// Builds the tool and adds it to `server`, baking the `facts` into
-    /// the tools that need them.
     pub fn register(self, server: ToolServer, facts: &SessionFacts) -> ToolServer {
         match self {
             Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace())),
@@ -151,7 +142,6 @@ mod tests {
         let handle = ToolName::SpawnAgent
             .register(ToolServer::new(), &facts)
             .run();
-        // `prompt` is missing: rig fails the schema before the tool ever runs
         let result = handle
             .execute("spawn_agent", r#"{"tools": []}"#, &mut ToolContext::new())
             .await;

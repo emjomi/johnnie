@@ -10,11 +10,8 @@ use rig::tool::PortableTool;
 
 use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT, WEB_CLIENT, web_timeout_message};
 
-/// How long a cached page is served after it was last fetched or read.
 const WEB_FETCH_TTL: Duration = Duration::from_mins(10);
 
-/// Converted pages of the whole daemon: every session and subagent shares this
-/// one cache, so a URL is fetched and converted once.
 static WEB_FETCH_CACHE: LazyLock<Mutex<HashMap<String, CachedPage>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -39,9 +36,8 @@ pub struct WebFetchArgs {
 
 pub struct WebFetch;
 
-/// The cached content of `url`; a hit re-arms its TTL, so a page read across
-/// pages is never re-fetched. A poisoned map is as good as a fresh one: the
-/// lock only ever guards plain map operations.
+// a cache hit re-arms the page's TTL, so paging through a page never re-fetches
+// it
 fn cached_page(url: &str) -> Option<Arc<str>> {
     WEB_FETCH_CACHE
         .lock()
@@ -54,8 +50,8 @@ fn cached_page(url: &str) -> Option<Arc<str>> {
         })
 }
 
-/// The cache's only eviction: an insert is the only way a page enters the map,
-/// so every insert first sweeps the expired pages.
+// every insert first sweeps the expired pages, an insert being the only chance
+// the map ever gets to shrink
 fn cache_page(url: &str, content: String) {
     let mut pages = WEB_FETCH_CACHE
         .lock()
@@ -135,8 +131,6 @@ impl PortableTool for WebFetch {
     }
 }
 
-/// The page of `content` from `start_index`, at most `TOOL_OUTPUT_LIMIT`
-/// characters, with a hint where to continue when the cut left a remainder out.
 fn paginate(content: &str, start_index: Option<usize>) -> String {
     let total = content.chars().count();
     let start = start_index.unwrap_or(0);

@@ -74,8 +74,6 @@ impl Renderer {
     }
 }
 
-/// Parses the arguments: `-p/--prompt <text>` is the optional first message,
-/// `-h/--help` prints usage and exits, anything else is an error.
 fn parse_args() -> Result<Option<String>> {
     let mut prompt = None;
     let mut args = env::args().skip(1);
@@ -122,16 +120,14 @@ async fn run() -> Result<()> {
     let (reader, mut writer) = stream.into_split();
 
     // written before stdin takes the writer, so it is always the session's first message
-    if let Some(text) = &prompt {
-        // a failed write only ever means the daemon is gone
-        if writer
+    if let Some(text) = &prompt
+        && writer
             .write_all(format!("{text}\n").as_bytes())
             .await
             .is_err()
-        {
-            eprintln!("connection closed");
-            std::process::exit(1);
-        }
+    {
+        eprintln!("connection closed");
+        std::process::exit(1);
     }
 
     let mut renderer = Renderer::new();
@@ -140,19 +136,17 @@ async fn run() -> Result<()> {
     }
     print!("{PROMPT}");
     if let Some(text) = &prompt {
-        // echo the auto-sent message the way a typed one is echoed by the terminal
         println!("{text}\n");
     }
     io::stdout().flush()?;
 
-    // spawned only after the echo is flushed, so its own prints never race it;
-    // stdin lives in its own task so input flows while main renders events
+    // spawned only after the echo is flushed, so their prints never race
     tokio::spawn(async move {
         let mut stdin = BufReader::new(tokio::io::stdin());
         loop {
             let mut line = String::new();
             match stdin.read_line(&mut line).await {
-                Ok(0) => std::process::exit(0), // stdin closed
+                Ok(0) => std::process::exit(0),
                 Ok(_) => {}
                 Err(err) => {
                     eprintln!("{err:#}");

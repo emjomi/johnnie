@@ -12,8 +12,7 @@ use rig::{
 };
 use tracing::{info, warn};
 
-/// Compaction starts once the last model call reached this share of the
-/// context; the margin is for the summary request itself.
+// the margin below the context leaves room for the summary request itself
 const COMPACTION_THRESHOLD: f64 = 0.9;
 
 const SUMMARY_INSTRUCTION: &str = "Summarize the conversation above so it can safely replace it for the next agent. \
@@ -27,8 +26,8 @@ fn summary_message(summary: &str) -> Message {
     ))
 }
 
-/// Whether `message` answers tool calls. A cut that drops the assistant message
-/// making a call leaves its answer dangling, which OpenAI-style providers reject.
+// a cut that drops the assistant message making a call leaves its answer
+// dangling, which OpenAI-style providers reject
 fn carries_tool_result(message: &Message) -> bool {
     matches!(
         message,
@@ -37,10 +36,10 @@ fn carries_tool_result(message: &Message) -> bool {
     )
 }
 
-/// How many leading `history` messages a summary may replace while the request
-/// built on the remainder stays valid: a prompt of its own is covered too (rig
-/// sends it with the request), a prompt answering a tool call keeps that call
-/// and everything after it. A cut replacing nothing is refused.
+// how many leading `history` messages a summary may replace while the request
+// built on the remainder stays valid — a prompt of its own is covered too (rig
+// sends it with the request), a prompt answering a tool call keeps that call and
+// everything after it
 fn cut_point(history: &[Message], prompt: &Message) -> Option<usize> {
     if !carries_tool_result(prompt) {
         return (!history.is_empty()).then_some(history.len() + 1);
@@ -50,23 +49,20 @@ fn cut_point(history: &[Message], prompt: &Message) -> Option<usize> {
         .find(|index| !carries_tool_result(&history[*index]))
 }
 
-/// A summary of the leading part of a transcript.
 #[derive(Clone)]
 pub struct Summary {
     text: String,
-    /// Leading messages of the transcript (as rig sees it) the summary replaced.
+    // how many leading messages of the transcript `text` replaced
     covered: usize,
 }
 
 impl Summary {
-    /// Where the summary's cut falls within the messages the turn appended:
-    /// `covered` counts the history the turn started from as well, while rig
-    /// reports only what the turn appended, hence `input_len`.
+    // `covered` counts the history the turn started from, while rig reports only
+    // what the turn appended, hence the `input_len` offset
     pub fn cut_in_run(&self, input_len: usize) -> usize {
         self.covered.saturating_sub(input_len)
     }
 
-    /// The transcript as the model should see it: the summary, then the rest.
     fn history(&self, transcript: &[Message]) -> Vec<Message> {
         std::iter::once(summary_message(&self.text))
             .chain(
@@ -77,16 +73,14 @@ impl Summary {
             .collect()
     }
 
-    /// The transcript of the turn that follows: the summary, then what the run
-    /// appended that the summary does not cover.
     pub fn persisted(&self, input_len: usize, run: Vec<Message>) -> Vec<Message> {
         std::iter::once(summary_message(&self.text))
             .chain(run.into_iter().skip(self.cut_in_run(input_len)))
             .collect()
     }
 
-    /// The history a turn that never settled resumes from: rig reported none
-    /// of its messages, so only the summary in force survives.
+    // a turn that never settled resumes from the summary alone, as rig reported
+    // none of its messages
     pub fn resumed(&self) -> Vec<Message> {
         vec![summary_message(&self.text)]
     }
@@ -98,52 +92,41 @@ impl Summary {
 
 #[derive(Default)]
 struct CompactionState {
-    /// `total_tokens` of the most recent model call; `None` while no call has
-    /// reported a usage figure.
+    // `total_tokens` of the most recent model call
     tokens: Option<u64>,
     in_force: Option<Summary>,
-    /// Summaries the session has not shown on its channel yet.
+    // summaries the session has not shown on its channel yet
     notices: Vec<String>,
 }
 
-/// The one lock the state is reached through; a guard never crosses an `await`,
-/// so a poisoned lock still holds usable values.
+// the guard never crosses an `await`, so a poisoned lock still holds usable values
 fn lock(state: &Mutex<CompactionState>) -> MutexGuard<'_, CompactionState> {
     state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A session's handle on the compaction its agent hook performs.
+// a session's handle on the compaction its agent hook performs
 pub struct Compaction(Arc<Mutex<CompactionState>>);
 
 impl Compaction {
-    /// Takes the summary in force, if one is: the session turns it into its
-    /// history itself.
     pub fn take(&self) -> Option<Summary> {
         lock(&self.0).in_force.take()
     }
 
-    /// Takes the summaries made since the last call: what the session shows
-    /// on its channel.
     pub fn take_notices(&self) -> Vec<String> {
         std::mem::take(&mut lock(&self.0).notices)
     }
 
-    /// Forgets the tallied tokens: a turn that resumed from a summary starts
-    /// from a transcript far smaller than the tokens were tallied over, so
-    /// they must not go on to trigger a summary of that summary.
+    // a resumed turn's tallied tokens belonged to the transcript the summary
+    // replaced, and must not trigger a summary of that summary
     pub fn forget_tokens(&self) {
         lock(&self.0).tokens = None;
     }
 }
 
-/// An agent hook that, once a session agent's last model call nears the model's
-/// limit, replaces the messages the model has already seen with a summary of
-/// them, sent onwards as a request patch.
 pub struct Compactor {
     model: DynModel<Completion>,
-    /// A model call this large is close enough to the context to compact.
     threshold_tokens: u64,
     preamble: String,
     tools: Vec<ToolDefinition>,
@@ -151,9 +134,9 @@ pub struct Compactor {
 }
 
 impl Compactor {
-    /// `preamble` and `tools` must be the agent's own, in its order: the summary
-    /// request continues the provider's own conversation, keeping prompt caching
-    /// from re-reading the context.
+    // `preamble` and `tools` must be the agent's own, in its order — the summary
+    // request continues the provider's own conversation, so prompt caching prefills
+    // it
     pub fn new(
         model: DynModel<Completion>,
         context_size: u64,
@@ -169,14 +152,10 @@ impl Compactor {
         }
     }
 
-    /// The handle the session follows the compaction through.
     pub fn handle(&self) -> Compaction {
         Compaction(self.state.clone())
     }
 
-    /// Summarizes `context` — the messages of the model's last call, the summary
-    /// in force standing for the ones it replaced. `None` on failure: the call
-    /// goes on uncompacted and the next call over the threshold tries again.
     async fn summarize(
         &self,
         context: &[Message],
@@ -236,9 +215,8 @@ impl AgentHook for Compactor {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        // a patch rewrites only the call it is made for (rig records a turn's
-        // messages apart from its request), so a summary made earlier in the
-        // turn has to be re-applied to every later call of it
+        // a patch rewrites only the call it is made for, so an in-force summary is
+        // re-applied to every later call of the turn
         let (mut in_force, tokens) = {
             let state = lock(&self.state);
             (
@@ -250,9 +228,9 @@ impl AgentHook for Compactor {
         };
         if let Some(tokens) = tokens {
             info!("summarizing the context at {tokens} tokens");
-            // summarizing over the context of the last call — the summary in
-            // force standing for the messages it replaced — keeps a long,
-            // tool-heavy turn inside the window, not just the first call
+            // summarizing over the last call's context, with the in-force summary
+            // standing for the messages it replaced, keeps a long, tool-heavy turn
+            // inside the window
             let context = match &in_force {
                 Some(summary) => summary.history(event.history),
                 None => event.history.to_vec(),
@@ -296,8 +274,8 @@ mod tests {
         y: i32,
     }
 
-    /// Stands in for a session tool: a summary request advertises exactly what
-    /// the agent advertises, so the test builds both from one definition.
+    // one definition serves both the agent and its summary request, which must
+    // advertise exactly the agent's own tools
     #[derive(Clone)]
     struct Add;
 
@@ -322,16 +300,11 @@ mod tests {
 
     struct Harness {
         agent: Agent,
-        /// The agent's model: records the calls the hook let through.
         calls: MockCompletionModel,
-        /// The model the hook summarizes with: records the summary requests.
         summaries: MockCompletionModel,
-        /// The handle the session would follow the compaction through.
         compaction: Compaction,
     }
 
-    /// A harness with `context_size` and scripted turns: `calls` is one entry per
-    /// agent call, `summaries` one per summary the hook may ask for.
     fn harness(
         context_size: u64,
         calls: impl IntoIterator<Item = impl IntoIterator<Item = MockStreamEvent>>,
@@ -394,8 +367,7 @@ mod tests {
         ]
     }
 
-    /// rig's own validator: the canonical-transcript rule OpenAI-style
-    /// providers apply to whatever they are sent.
+    // rig's own validator of the canonical-transcript rule OpenAI-style providers apply
     fn assert_canonical_transcript(request: &CompletionRequest) {
         assert_eq!(validate_canonical(&request.chat_history), Ok(()));
     }
@@ -446,7 +418,6 @@ mod tests {
 
         let call = &harness.calls.requests()[0];
         let summary = &harness.summaries.requests()[0];
-        // the cut must not orphan a result from its call in the summary's own transcript either
         assert_canonical_transcript(summary);
         assert_eq!(summary.tools, call.tools);
         // the processed transcript stays the shared cache prefix; rig folds the
@@ -475,7 +446,6 @@ mod tests {
         let sent = &harness.calls.requests()[1].chat_history;
         assert_eq!(sent[0], Message::system(PREAMBLE));
         assert_eq!(sent[1], summary_message("the summary"));
-        // the call the prompt answers stays, and with it the request's tail
         assert_eq!(calls_of(&sent[2]), ["c1"]);
         assert!(carries_tool_result(sent.last().expect("a prompt")));
         assert_eq!(sent.len(), 4);
@@ -509,8 +479,6 @@ mod tests {
 
         let calls = harness.calls.requests();
         assert_eq!(harness.summaries.requests().len(), 2);
-        // the call right after the failed summary went out whole, the next one
-        // over the threshold got the summary that finally arrived
         assert!(!summarized(&calls[1]));
         assert!(summarized(&calls[2]));
         assert_canonical_transcript(&calls[2]);
@@ -522,18 +490,14 @@ mod tests {
         let result =
             Message::tool_result(CallId::from_wire("c1"), ToolName::new("add").unwrap(), "3");
 
-        // a prompt of its own is covered along with the whole history: rig sends
-        // it with the request, so it is never asked about twice
         assert_eq!(
             cut_point(&[Message::user("q")], &Message::user("new")),
             Some(2)
         );
-        // a prompt answering a call keeps the call it answers
         assert_eq!(
             cut_point(&[Message::user("q"), call.clone()], &result),
             Some(1)
         );
-        // nothing left to replace: a summary would cost a call for no gain
         assert_eq!(cut_point(&[], &Message::user("new")), None);
         assert_eq!(cut_point(std::slice::from_ref(&result), &result), None);
     }
@@ -550,8 +514,7 @@ mod tests {
             [MockTurn::text("the summary")],
         );
 
-        // the turn dies after its summary, without a FinalResponse: the session
-        // rebuilds its history as Session::turn does
+        // this turn must die after its summary, without a FinalResponse
         let mut stream = harness.agent.prompt("add them").history(history()).stream();
         while let Some(item) = stream.next().await {
             assert!(!matches!(item, Ok(MultiTurnStreamItem::FinalResponse(_))));
@@ -560,9 +523,7 @@ mod tests {
             }
         }
         assert_eq!(harness.summaries.requests().len(), 1);
-        // as `Session::turn` settles a dead turn: the summary is its whole
-        // history, and the tokens tallied for the transcript the summary
-        // replaced are forgotten so that they cannot summarize the summary
+        // settling the dead turn as `Session::turn` does
         let in_force = harness
             .compaction
             .take()
@@ -585,8 +546,6 @@ mod tests {
             Message::assistant("the answer"),
         ];
 
-        // `covered` counts the two messages the turn started from as well, so the
-        // tail starts with the call the summary left standing
         assert_eq!(
             summary.persisted(2, run),
             vec![

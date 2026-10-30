@@ -1,20 +1,3 @@
-//! The session log: every message every session finishes, one JSON line
-//! each, appended to the `transcript.jsonl` of its root's dir (see
-//! [`crate::session::session_path`]) as its turn settles — a turn reaches
-//! the log whole or not at all, whatever killed it.
-//!
-//! Reader contract:
-//! - every line stands alone: `timestamp` (RFC 3339 of the turn's end with
-//!   its offset and zone annotation), `session` (the session's uuid in the
-//!   hyphenated form serde renders a `Uuid` by — the very form a root's dir
-//!   is named by) and, for a subagent, `parent`;
-//! - a line that does not parse, and a `type` a reader does not know, are
-//!   skipped: the format grows by gaining types, never by migrating a file;
-//! - a turn's whole batch is one write under one process-wide lock;
-//! - the resume invariant: a session's history rebuilds from its last
-//!   `compaction` line's `summary` plus the `message` lines after it — the
-//!   line sits exactly where that summary cut the transcript.
-
 use std::{io, path::Path};
 
 use jiff::Zoned;
@@ -24,39 +7,28 @@ use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tracing::warn;
 use uuid::Uuid;
 
-/// Whose line an entry is; flattened into every entry, so every line
-/// stands alone (see the module docs).
+// whose line an entry is, flattened into every entry so every line stands alone
 #[derive(Serialize)]
 pub struct Source {
-    /// When the turn ended: every line of its batch is stamped with it.
     pub timestamp: Zoned,
-    /// The session that finished the turn.
     pub session: Uuid,
-    /// The session that spawned it — absent for a root's own lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<Uuid>,
 }
 
-/// One line of the log.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Entry<'a> {
-    /// A finished message verbatim as rig keeps it — as the model saw it:
-    /// a malformed tool call keeps its raw arguments.
     Message {
         #[serde(flatten)]
         source: &'a Source,
         message: &'a Message,
     },
-    /// The summary now standing for the `message` lines before it.
     Compaction {
         #[serde(flatten)]
         source: &'a Source,
         summary: &'a str,
     },
-    /// The error that ended the turn: the whole record of a turn that never
-    /// settled, and an extra line after its messages for one that settled
-    /// but could not be delivered.
     TurnFailed {
         #[serde(flatten)]
         source: &'a Source,
@@ -64,9 +36,8 @@ pub enum Entry<'a> {
     },
 }
 
-/// The batch of one finished turn, in the model's own order: a settled run's
-/// messages around its in-force summary's `cut`; a run that never settled
-/// keeps only the summary its turn resumes from, and the error.
+// the batch of one finished turn — its messages around the in-force summary's
+// `cut`, then its failure, if any
 pub fn batch<'a>(
     source: &'a Source,
     run: Option<&'a [Message]>,
@@ -89,13 +60,10 @@ pub fn batch<'a>(
     entries
 }
 
-/// The one lock every session log is written under, so no two batches ever
-/// interleave in a file. Its `tokio` guard crosses the write's `await`s and
-/// cannot poison.
+// every session log is written under this one lock, so no two batches ever
+// interleave in a file
 static LOCK: Mutex<()> = Mutex::const_new(());
 
-/// The batch as the text to append: one line per entry; an entry that does
-/// not serialize is a `warn!` and a dropped line.
 fn render(entries: &[Entry<'_>]) -> String {
     let mut text = String::new();
     for entry in entries {
@@ -110,10 +78,7 @@ fn render(entries: &[Entry<'_>]) -> String {
     text
 }
 
-/// Appends `entries` to the log at `log` as one line per entry: the whole
-/// batch is one write under the one lock, creating the log's dir. A failure
-/// is the caller's to weigh: for a session's turn it must cost no more than
-/// the dropped batch.
+// appends the whole batch as one write under the one lock, creating the log's dir
 pub async fn record(log: &Path, entries: &[Entry<'_>]) -> io::Result<()> {
     let lines = render(entries);
     if lines.is_empty() {
@@ -159,7 +124,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_record_appends_its_batch_under_a_created_dir() {
-        // pid-suffixed: a parallel test run (or another user's) must not clash
+        // pid-suffixed so parallel test runs cannot clash
         let log = std::env::temp_dir()
             .join(format!("johnnie-recorder-test-{}", std::process::id()))
             .join("transcript.jsonl");
@@ -174,7 +139,7 @@ mod tests {
             .unwrap();
         record(&log, &batch(&source, Some(&[]), 0, None, None))
             .await
-            .unwrap(); // never touches the file
+            .unwrap(); // an empty batch must not touch the file
         let content = tokio::fs::read_to_string(&log).await.unwrap();
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2, "both batches appended in order");
