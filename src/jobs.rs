@@ -74,6 +74,7 @@ async fn run(
     .named(&job.name)?
     .serve()
     .await?;
+    info!("finished");
     Ok(())
 }
 
