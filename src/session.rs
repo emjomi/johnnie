@@ -1,11 +1,16 @@
-mod compaction;
+mod compactor;
 mod recorder;
+#[cfg(test)]
+pub mod test_utils;
 
-use std::{env, io, path::PathBuf};
+use std::{
+    env, io,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard},
+};
 
 use anyhow::Result;
 use futures::StreamExt;
-use jiff::Zoned;
 use johnnie::{Outgoing, home, xdg_dir};
 use rig::{
     DynModel,
@@ -23,9 +28,17 @@ use crate::{
     channels::Channel,
     tools::{SessionFacts, ToolName},
 };
-use compaction::{Compaction, Compactor, Summary};
+use compactor::Compactor;
 
 const MAX_TURNS: usize = 1000;
+
+pub const TRANSCRIPT: &str = "transcript.jsonl";
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn session_path(name: &str) -> io::Result<PathBuf> {
     let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
@@ -38,15 +51,11 @@ pub fn session_path(name: &str) -> io::Result<PathBuf> {
 pub struct Session<C: Channel> {
     id: Uuid,
     parent_id: Option<Uuid>,
-    dir: PathBuf,
     agent: Agent,
     channel: C,
-    history: Vec<Message>,
-    compaction: Compaction,
+    recorder: recorder::Recorder,
 }
 
-// the three origin methods below consume the builder, so a session can never
-// carry two origins, or none
 pub struct SessionBuilder<C: Channel> {
     channel: C,
     preamble: String,
@@ -78,9 +87,8 @@ impl<C: Channel> SessionBuilder<C> {
             context_size,
             tools,
         } = self;
-        // the tool server is assembled by hand so the agent's own registry stays
-        // the single source of its tool definitions, keeping the summary request a
-        // cheap prefill
+        // hand-assembled so the agent's own registry stays the single source of
+        // its tool definitions, keeping the summary request a cheap prefill
         let facts = SessionFacts {
             id,
             dir: &dir,
@@ -95,28 +103,30 @@ impl<C: Channel> SessionBuilder<C> {
                 name.register(server, &facts)
             })
             .run();
+        let recorder = recorder::Recorder::new(dir.join(TRANSCRIPT), id, parent_id);
         let compactor = Compactor::new(
             model.clone(),
             context_size,
             &preamble,
             tool_handle.static_tool_defs(),
+            recorder.clone(),
         );
-        let compaction = compactor.handle();
         let agent = AgentBuilder::new(model)
             .preamble(&preamble)
             .tool_server_handle(tool_handle)
             .default_max_turns(MAX_TURNS)
+            // rig fires hooks in this order, and the `Recorder`'s archive of a call
+            // expects that call's summary already reported by the `Compactor`
             .add_hook(compactor)
+            .add_hook(recorder.clone())
             .build();
 
         Session {
             id,
             parent_id,
-            dir,
             agent,
             channel,
-            history: Vec::new(),
-            compaction,
+            recorder,
         }
     }
 }
@@ -154,27 +164,19 @@ impl<C: Channel> Session<C> {
     }
 
     async fn turn(&mut self, text: &str) -> Result<()> {
-        // the turn's archive and its settled history both count from here
-        let input_len = self.history.len();
-
-        let mut stream = self.agent.prompt(text).history(&self.history).stream();
-        // `failure` is the turn's cause, a stream error or an undeliverable send,
-        // and becomes the `turn_failed` line. `delivery` is a send error, returned
-        // to `serve` only once the turn is archived
-        let mut run = None;
+        let mut stream = self
+            .agent
+            .prompt(text)
+            .history(self.recorder.live())
+            .stream();
         let mut failure = None;
         let mut delivery = None;
         while let Some(item) = stream.next().await {
-            // the last call of a turn may have summarized *and* errored, so the
-            // notices are taken on every item
-            let notices = self.compaction.take_notices();
+            // the last call may have summarized *and* errored, so notices
+            // ride every item
+            let notices = self.recorder.take_notices();
             let event = match item {
-                Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    run = Some(response.messages);
-                    None
-                }
-                // rig ends the turn on an error item only after that call's
-                // notices have gone out
+                Ok(MultiTurnStreamItem::FinalResponse(_)) => None,
                 Err(err) => {
                     warn!("turn failed ({err:#})");
                     failure = Some(err.to_string());
@@ -188,7 +190,6 @@ impl<C: Channel> Session<C> {
             {
                 if let Err(err) = self.channel.send(event).await {
                     warn!("turn could not be delivered ({err:#})");
-                    // a stream error outranks a delivery error as the turn's cause
                     failure.get_or_insert_with(|| err.to_string());
                     delivery = Some(err);
                     break;
@@ -199,48 +200,14 @@ impl<C: Channel> Session<C> {
             }
         }
 
-        // the archive happens before the history settles, so the two always say
-        // the same thing
-        let in_force = self.compaction.take();
-        let source = recorder::Source {
-            timestamp: Zoned::now(),
-            session: self.id,
-            parent: self.parent_id,
-        };
-        let entries = recorder::batch(
-            &source,
-            run.as_deref(),
-            in_force.as_ref().map_or(0, |c| c.cut_in_run(input_len)),
-            in_force.as_ref().map(Summary::text),
-            failure.as_deref(),
-        );
-        let transcript = self.transcript();
-        if let Err(err) = recorder::record(&transcript, &entries).await {
-            warn!("turn not archived to {} ({err:#})", transcript.display());
-        }
-        match (run, in_force) {
-            (Some(run), Some(in_force)) => self.history = in_force.persisted(input_len, run),
-            (Some(run), None) => self.history.extend(run),
-            // a dead turn leaves nothing but its summary, which becomes the
-            // history the next turn starts from; the tokens tallied for the
-            // replaced transcript must not go on to summarize the summary
-            (None, Some(in_force)) => {
-                self.history = in_force.resumed();
-                self.compaction.forget_tokens();
-            }
-            (None, None) => {}
+        if let Some(error) = &failure {
+            self.recorder.fail(error).await;
         }
 
         delivery.map_or(Ok(()), Err)
     }
-
-    fn transcript(&self) -> PathBuf {
-        self.dir.join("transcript.jsonl")
-    }
 }
 
-// a malformed call keeps its raw args, so the channel shows what the model
-// sent rather than what rig parsed
 fn outgoing(item: MultiTurnStreamItem) -> Option<Outgoing> {
     match item {
         MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
@@ -282,6 +249,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::session::test_utils::TestDir;
     use crate::tools::ToolName;
 
     #[derive(Default)]
@@ -307,10 +275,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_call_and_its_result_reach_the_channel() {
-        // a pid-suffixed temp dir rather than `root()`, so mock turns stay out of
-        // the real session archive and parallel runs cannot clash
-        let dir = std::env::temp_dir().join(format!("johnnie-session-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("tree");
         let model = MockCompletionModel::from_stream_turns(vec![
             vec![
                 MockStreamEvent::tool_call(
@@ -340,20 +305,19 @@ mod tests {
             10_000,
             [ToolName::SpawnAgent],
         )
-        .spawned_by(Uuid::nil(), 0, dir.clone());
+        .spawned_by(Uuid::nil(), 0, dir.path().to_path_buf());
 
         let channel = session.serve().await.expect("the turn settles");
-        let transcript = std::fs::read_to_string(dir.join("transcript.jsonl"))
+        let transcript = std::fs::read_to_string(dir.transcript())
             .expect("the turn archived its transcript to the session's dir");
         assert!(
             transcript.contains("\"type\":\"message\"")
                 && transcript.contains("\"go\"")
-                && transcript.contains("\"parent\"")
+                && transcript.contains("\"parent_id\"")
                 && transcript.contains("sub done"),
             "the whole tree — the root's turn and its subagent's — logs to \
              the root's one file: {transcript}"
         );
-        std::fs::remove_dir_all(&dir).expect("the test's transcript dir is removable");
 
         let [
             Outgoing::ToolCall { id, name, .. },
@@ -373,5 +337,45 @@ mod tests {
         assert_eq!(result_id, id, "the result answers its own call");
         assert!(output.contains("sub done"), "{output}");
         assert_eq!(text, "done");
+    }
+
+    #[tokio::test]
+    async fn a_dead_turn_archives_its_prompt_then_its_failure() {
+        let dir = TestDir::new("dead-turn");
+        let model =
+            MockCompletionModel::from_stream_turns(vec![vec![MockStreamEvent::error("boom")]])
+                .erase();
+        let session = Session::builder(
+            Probe {
+                prompt: Some("go".into()),
+                ..Default::default()
+            },
+            "preamble",
+            model,
+            10_000,
+            [],
+        )
+        .spawned_by(Uuid::nil(), 0, dir.path().to_path_buf());
+
+        session
+            .serve()
+            .await
+            .expect("a dead turn settles the session");
+        let lines: Vec<String> = std::fs::read_to_string(dir.transcript())
+            .expect("the dead turn archived to the session's dir")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let [prompt, failure] = lines.as_slice() else {
+            panic!("a dead turn archives its prompt, then notes its death: {lines:?}");
+        };
+        assert!(
+            prompt.contains("\"role\":\"user\"") && prompt.contains("go"),
+            "{prompt}"
+        );
+        assert!(
+            failure.contains("\"type\":\"turn_failed\"") && failure.contains("boom"),
+            "{failure}"
+        );
     }
 }

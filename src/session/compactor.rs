@@ -1,10 +1,14 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Mutex;
 
+use crate::session::{
+    lock,
+    recorder::{Recorder, Summary},
+};
 use rig::{
     DynModel,
     agent::{
         AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelTurnAction,
-        ModelTurnFinished, RequestPatch,
+        ModelTurnFinished, RequestPatch, RunSettled, SettledOutcome,
     },
     completion::{CompletionRequest, ToolDefinition},
     message::{Message, UserContent},
@@ -20,14 +24,6 @@ Cover the goal, what is done, blockers, decisions, constraints, important contex
 The next agent should be able to continue without asking the user again. \
 Answer with the summary text alone.";
 
-fn summary_message(summary: &str) -> Message {
-    Message::user(format!(
-        "The previous conversation was compacted. Use this summary as context:\n\n{summary}"
-    ))
-}
-
-// a cut that drops the assistant message making a call leaves its answer
-// dangling, which OpenAI-style providers reject
 fn carries_tool_result(message: &Message) -> bool {
     matches!(
         message,
@@ -36,10 +32,9 @@ fn carries_tool_result(message: &Message) -> bool {
     )
 }
 
-// how many leading `history` messages a summary may replace while the request
-// built on the remainder stays valid — a prompt of its own is covered too (rig
-// sends it with the request), a prompt answering a tool call keeps that call and
-// everything after it
+// the leading transcript messages a summary may replace without orphaning a
+// tool result from its call; a prompt answering a call keeps that call and all
+// after it, a prompt of the turn's own is covered too
 fn cut_point(history: &[Message], prompt: &Message) -> Option<usize> {
     if !carries_tool_result(prompt) {
         return (!history.is_empty()).then_some(history.len() + 1);
@@ -49,111 +44,42 @@ fn cut_point(history: &[Message], prompt: &Message) -> Option<usize> {
         .find(|index| !carries_tool_result(&history[*index]))
 }
 
-#[derive(Clone)]
-pub struct Summary {
-    text: String,
-    // how many leading messages of the transcript `text` replaced
-    covered: usize,
-}
-
-impl Summary {
-    // `covered` counts the history the turn started from, while rig reports only
-    // what the turn appended, hence the `input_len` offset
-    pub fn cut_in_run(&self, input_len: usize) -> usize {
-        self.covered.saturating_sub(input_len)
-    }
-
-    fn history(&self, transcript: &[Message]) -> Vec<Message> {
-        std::iter::once(summary_message(&self.text))
-            .chain(
-                transcript[self.covered.min(transcript.len())..]
-                    .iter()
-                    .cloned(),
-            )
-            .collect()
-    }
-
-    pub fn persisted(&self, input_len: usize, run: Vec<Message>) -> Vec<Message> {
-        std::iter::once(summary_message(&self.text))
-            .chain(run.into_iter().skip(self.cut_in_run(input_len)))
-            .collect()
-    }
-
-    // a turn that never settled resumes from the summary alone, as rig reported
-    // none of its messages
-    pub fn resumed(&self) -> Vec<Message> {
-        vec![summary_message(&self.text)]
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-}
-
 #[derive(Default)]
-struct CompactionState {
-    // `total_tokens` of the most recent model call
+struct Policy {
     tokens: Option<u64>,
     in_force: Option<Summary>,
-    // summaries the session has not shown on its channel yet
-    notices: Vec<String>,
 }
 
-// the guard never crosses an `await`, so a poisoned lock still holds usable values
-fn lock(state: &Mutex<CompactionState>) -> MutexGuard<'_, CompactionState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-// a session's handle on the compaction its agent hook performs
-pub struct Compaction(Arc<Mutex<CompactionState>>);
-
-impl Compaction {
-    pub fn take(&self) -> Option<Summary> {
-        lock(&self.0).in_force.take()
-    }
-
-    pub fn take_notices(&self) -> Vec<String> {
-        std::mem::take(&mut lock(&self.0).notices)
-    }
-
-    // a resumed turn's tallied tokens belonged to the transcript the summary
-    // replaced, and must not trigger a summary of that summary
-    pub fn forget_tokens(&self) {
-        lock(&self.0).tokens = None;
-    }
-}
-
+// the compaction policy as an agent hook: past the threshold the same model
+// summarizes what it has seen, the summary is patched into every later call,
+// and reported to the session's `Recorder` to log on the very cut it replaces
 pub struct Compactor {
     model: DynModel<Completion>,
     threshold_tokens: u64,
     preamble: String,
     tools: Vec<ToolDefinition>,
-    state: Arc<Mutex<CompactionState>>,
+    recorder: Recorder,
+    state: Mutex<Policy>,
 }
 
 impl Compactor {
     // `preamble` and `tools` must be the agent's own, in its order — the summary
-    // request continues the provider's own conversation, so prompt caching prefills
-    // it
+    // request continues the provider's own conversation, so caching prefills it
     pub fn new(
         model: DynModel<Completion>,
         context_size: u64,
         preamble: &str,
         tools: Vec<ToolDefinition>,
+        recorder: Recorder,
     ) -> Self {
         Self {
             model,
             threshold_tokens: (context_size as f64 * COMPACTION_THRESHOLD) as u64,
             preamble: preamble.to_string(),
             tools,
-            state: Arc::new(Mutex::new(CompactionState::default())),
+            recorder,
+            state: Mutex::new(Policy::default()),
         }
-    }
-
-    pub fn handle(&self) -> Compaction {
-        Compaction(self.state.clone())
     }
 
     async fn summarize(
@@ -192,9 +118,8 @@ impl Compactor {
             text: summary,
             covered,
         };
-        let mut state = lock(&self.state);
-        state.in_force = Some(summary.clone());
-        state.notices.push(summary.text.clone());
+        self.recorder.note_compaction(summary.clone());
+        lock(&self.state).in_force = Some(summary.clone());
         info!("compacted {covered} leading messages");
         Some(summary)
     }
@@ -215,8 +140,8 @@ impl AgentHook for Compactor {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        // a patch rewrites only the call it is made for, so an in-force summary is
-        // re-applied to every later call of the turn
+        // a patch reaches only the call it is made for, so an in-force summary
+        // is re-applied to every later call of the turn
         let (mut in_force, tokens) = {
             let state = lock(&self.state);
             (
@@ -228,9 +153,8 @@ impl AgentHook for Compactor {
         };
         if let Some(tokens) = tokens {
             info!("summarizing the context at {tokens} tokens");
-            // summarizing over the last call's context, with the in-force summary
-            // standing for the messages it replaced, keeps a long, tool-heavy turn
-            // inside the window
+            // the new summary sees the last call's own view — the patched
+            // context, the in-force summary standing for the messages it replaced
             let context = match &in_force {
                 Some(summary) => summary.history(event.history),
                 None => event.history.to_vec(),
@@ -245,100 +169,35 @@ impl AgentHook for Compactor {
             None => CompletionCallAction::continue_run(),
         }
     }
+
+    // a settled run's history is already cut; a stale `covered` would cut that
+    // tail again — a run dropped before settling keeps its summary in force, and
+    // the next turn starts from that same view
+    async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
+        let mut state = lock(&self.state);
+        // the tallied tokens belonged to the replaced transcript — forgotten,
+        // they never make the next turn summarize its own summary
+        if matches!(event.outcome, SettledOutcome::Error(_)) && state.in_force.is_some() {
+            state.tokens = None;
+        }
+        state.in_force = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
     use futures::StreamExt;
     use rig::{
-        agent::{Agent, AgentBuilder},
         completion::CompletionRequest,
         message::{AssistantContent, CallId, ToolName},
         prelude::*,
-        test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
-        tool::{PortableTool, tool_definition},
+        test_utils::{MockStreamEvent, MockTurn},
         transcript::validate_canonical,
     };
-    use serde::Deserialize;
     use serde_json::json;
 
     use super::*;
-
-    const PREAMBLE: &str = "the preamble";
-
-    #[derive(Deserialize, schemars::JsonSchema)]
-    struct AddArgs {
-        x: i32,
-        y: i32,
-    }
-
-    // one definition serves both the agent and its summary request, which must
-    // advertise exactly the agent's own tools
-    #[derive(Clone)]
-    struct Add;
-
-    impl PortableTool for Add {
-        const NAME: &'static str = "add";
-        type Args = AddArgs;
-        type Output = String;
-        type Error = Infallible;
-
-        fn description(&self) -> String {
-            "Add x and y together".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::to_value(schemars::schema_for!(AddArgs)).expect("invalid schema")
-        }
-
-        async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-            Ok((args.x + args.y).to_string())
-        }
-    }
-
-    struct Harness {
-        agent: Agent,
-        calls: MockCompletionModel,
-        summaries: MockCompletionModel,
-        compaction: Compaction,
-    }
-
-    fn harness(
-        context_size: u64,
-        calls: impl IntoIterator<Item = impl IntoIterator<Item = MockStreamEvent>>,
-        summaries: impl IntoIterator<Item = MockTurn>,
-    ) -> Harness {
-        let add = Add;
-        let agent_model = MockCompletionModel::from_stream_turns(calls);
-        let summary_model = MockCompletionModel::from_turns(summaries);
-        let compactor = Compactor::new(
-            summary_model.clone().erase(),
-            context_size,
-            PREAMBLE,
-            vec![tool_definition(&add)],
-        );
-        let compaction = compactor.handle();
-        Harness {
-            agent: AgentBuilder::new(agent_model.clone().erase())
-                .preamble(PREAMBLE)
-                .tool(add)
-                .default_max_turns(4)
-                .add_hook(compactor)
-                .build(),
-            calls: agent_model,
-            summaries: summary_model,
-            compaction,
-        }
-    }
-
-    async fn drive(harness: &Harness, prompt: &str, history: Vec<Message>) {
-        let mut stream = harness.agent.prompt(prompt).history(history).stream();
-        while let Some(item) = stream.next().await {
-            assert!(item.is_ok(), "the run failed: {item:?}");
-        }
-    }
+    use crate::session::test_utils::{PREAMBLE, TestAgent};
 
     fn scripted_turns(events: &[(&str, u64)]) -> Vec<Vec<MockStreamEvent>> {
         events
@@ -367,15 +226,16 @@ mod tests {
         ]
     }
 
-    // rig's own validator of the canonical-transcript rule OpenAI-style providers apply
     fn assert_canonical_transcript(request: &CompletionRequest) {
         assert_eq!(validate_canonical(&request.chat_history), Ok(()));
     }
 
     fn summarized(request: &CompletionRequest) -> bool {
-        request
-            .chat_history
-            .contains(&summary_message("the summary"))
+        request.chat_history.iter().any(|message| {
+            matches!(message, Message::User { content }
+                if content.iter().any(|item| matches!(item,
+                    rig::message::UserContent::Text(text) if text.text.contains("was compacted"))))
+        })
     }
 
     fn calls_of(message: &Message) -> Vec<String> {
@@ -393,35 +253,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_call_over_the_threshold_is_summarized_once() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "once",
             10_000,
             scripted_turns(&[("c1", 9_500), ("", 1_200)]),
             [MockTurn::text("the summary")],
         );
 
-        drive(&harness, "add them", history()).await;
+        harness.drive("add them", history()).await;
 
         assert_eq!(harness.summaries.requests().len(), 1);
         assert_canonical_transcript(&harness.calls.requests()[1]);
-        assert_eq!(harness.compaction.take_notices(), ["the summary"]);
+        assert_eq!(harness.recorder.take_notices(), ["the summary"]);
     }
 
     #[tokio::test]
     async fn the_summary_request_continues_the_agents_own_request() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "request",
             10_000,
             scripted_turns(&[("c1", 9_500), ("", 1_200)]),
             [MockTurn::text("the summary")],
         );
 
-        drive(&harness, "add them", history()).await;
+        harness.drive("add them", history()).await;
 
         let call = &harness.calls.requests()[0];
         let summary = &harness.summaries.requests()[0];
         assert_canonical_transcript(summary);
         assert_eq!(summary.tools, call.tools);
-        // the processed transcript stays the shared cache prefix; rig folds the
-        // ask into the trailing user message, as its last block
         assert!(summary.chat_history.starts_with(&call.chat_history));
         assert!(
             matches!(
@@ -435,38 +295,46 @@ mod tests {
 
     #[tokio::test]
     async fn the_summary_replaces_the_covered_prefix_only() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "prefix",
             10_000,
             scripted_turns(&[("c1", 9_500), ("", 1_200)]),
             [MockTurn::text("the summary")],
         );
 
-        drive(&harness, "add them", history()).await;
+        harness.drive("add them", history()).await;
 
         let sent = &harness.calls.requests()[1].chat_history;
         assert_eq!(sent[0], Message::system(PREAMBLE));
-        assert_eq!(sent[1], summary_message("the summary"));
+        assert!(summarized(&harness.calls.requests()[1]));
         assert_eq!(calls_of(&sent[2]), ["c1"]);
-        assert!(carries_tool_result(sent.last().expect("a prompt")));
+        assert!(
+            matches!(sent.last(),
+                Some(Message::User { content })
+                    if content.iter().any(|item| matches!(item, UserContent::ToolResult(..)))),
+            "the prompt answering the kept call stays last: {sent:?}"
+        );
         assert_eq!(sent.len(), 4);
     }
 
     #[tokio::test]
     async fn a_turn_under_the_threshold_is_left_alone() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "under",
             10_000,
             scripted_turns(&[("", 8_900)]),
             [MockTurn::text("the summary")],
         );
 
-        drive(&harness, "hi", history()).await;
+        harness.drive("hi", history()).await;
 
         assert!(harness.summaries.requests().is_empty());
     }
 
     #[tokio::test]
     async fn a_failed_summary_is_retried_by_the_next_call_over_the_threshold() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "retry",
             10_000,
             scripted_turns(&[("c1", 9_500), ("c2", 9_500), ("", 1_200)]),
             [
@@ -475,7 +343,7 @@ mod tests {
             ],
         );
 
-        drive(&harness, "add them", history()).await;
+        harness.drive("add them", history()).await;
 
         let calls = harness.calls.requests();
         assert_eq!(harness.summaries.requests().len(), 2);
@@ -504,7 +372,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_turn_after_a_dead_one_does_not_resummarize_the_summary() {
-        let harness = harness(
+        let harness = TestAgent::new(
+            "dead",
             10_000,
             [
                 scripted_turns(&[("c1", 9_500)]).remove(0),
@@ -515,7 +384,7 @@ mod tests {
         );
 
         // this turn must die after its summary, without a FinalResponse
-        let mut stream = harness.agent.prompt("add them").history(history()).stream();
+        let mut stream = harness.agent.prompt("add them").stream();
         while let Some(item) = stream.next().await {
             assert!(!matches!(item, Ok(MultiTurnStreamItem::FinalResponse(_))));
             if item.is_err() {
@@ -523,37 +392,71 @@ mod tests {
             }
         }
         assert_eq!(harness.summaries.requests().len(), 1);
-        // settling the dead turn as `Session::turn` does
-        let in_force = harness
-            .compaction
-            .take()
-            .expect("the summary survives the dead turn");
-        harness.compaction.forget_tokens();
-        drive(&harness, "next", in_force.resumed()).await;
+        harness.drive("next", harness.recorder.live()).await;
         assert_eq!(harness.summaries.requests().len(), 1);
     }
 
-    #[test]
-    fn the_next_turn_keeps_what_the_summary_does_not_cover() {
-        let summary = Summary {
-            text: "the summary".to_string(),
-            covered: 3,
-        };
-        let run = vec![
-            Message::user("the question of the turn"),
-            Message::assistant("a call"),
-            Message::user("its result"),
-            Message::assistant("the answer"),
-        ];
+    #[tokio::test]
+    async fn the_compaction_line_lands_on_the_cut_the_log_must_rebuild() {
+        let harness = TestAgent::new(
+            "cut",
+            10_000,
+            scripted_turns(&[("c1", 9_500), ("", 1_200)]),
+            [MockTurn::text("the summary")],
+        );
 
+        harness.drive("add them", Vec::new()).await;
+
+        let lines: Vec<String> = std::fs::read_to_string(harness.dir.transcript())
+            .expect("the cut's transcript is archived")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let kinds: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split('"').nth(3).unwrap_or("?"))
+            .collect();
         assert_eq!(
-            summary.persisted(2, run),
-            vec![
-                summary_message("the summary"),
-                Message::assistant("a call"),
-                Message::user("its result"),
-                Message::assistant("the answer"),
-            ]
+            kinds,
+            ["message", "compaction", "message", "message", "message"],
+            "{lines:?}"
+        );
+        let rebuilt = &lines[1..];
+        assert!(
+            rebuilt[0].contains("the summary")
+                && rebuilt[1].contains("c1")
+                && rebuilt[1].contains("\"role\":\"assistant\"")
+                && rebuilt[2].contains("\"role\":\"user\"")
+                && rebuilt[3].contains("the answer"),
+            "the resume rule must rebuild the live request's history: {lines:?}"
+        );
+        let live = format!("{:?}", harness.recorder.live());
+        assert!(
+            live.contains("was compacted") && live.contains("c1"),
+            "the live history must match the log's tail: {live}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_turn_after_a_compacted_one_sends_the_whole_cut_history() {
+        let harness = TestAgent::new(
+            "tail",
+            10_000,
+            scripted_turns(&[("", 8_900), ("c1", 9_500), ("", 1_200), ("", 1_300)]),
+            [MockTurn::text("the summary")],
+        );
+
+        harness.drive("first", Vec::new()).await;
+        harness.drive("second", harness.recorder.live()).await;
+        harness.drive("next", harness.recorder.live()).await;
+
+        assert_eq!(harness.summaries.requests().len(), 1);
+        let requests = harness.calls.requests();
+        let after = requests.last().expect("the third turn makes its call");
+        let history = format!("{:?}", after.chat_history);
+        assert!(
+            history.contains("c1") && history.contains("the answer"),
+            "the whole tail the summary left must reach the next turn: {history}"
         );
     }
 }

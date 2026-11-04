@@ -5,7 +5,7 @@
 Johnnie — a personal AI agent in Rust on the `rig` framework. One daemon
 serves the agent over two channels, Telegram and a Unix socket (`johnnie-cli`
 is its client), and runs cron-scheduled jobs. Every session — root, job or
-subagent — appends every turn it finishes as JSON lines to its session log.
+subagent — appends every message it commits as a JSON line to its session log.
 
 ## Commands
 
@@ -77,21 +77,33 @@ the parent's dir, one level deeper).
   tool calls awaits its result. A retryable send failure defers that message
   and everything behind it; a failure the API will repeat drops only its own
   message.
-- `src/session/compaction.rs` — the `Compactor` agent hook — once the last model
-  call reaches 0.9 of the context, the same model summarizes what it has
-  already seen, and that summary is patched into every later request of the
-  turn (a `RequestPatch` reaches only the call it is made for). The summary
-  request repeats the agent's own preamble and tool definitions and continues
-  the just-processed transcript, so prompt caching prefills the ask alone;
-  the cut never orphans a tool result from its call.
-- `src/session/recorder.rs` — the session log — a settled turn's rig messages,
-  one line each, around the in-force summary's cut; a dead turn leaves only
-  its summary and a `turn_failed` line. Reader contract — every line stands
-  alone, and unparsable lines or unknown `type`s are skipped, so the format
-  grows by gaining types, never by migrating. The resume invariant — a session's
-  history rebuilds from its last `compaction` line's summary plus the
-  `message` lines after it. The file lives outside every sandbox, so no agent
-  can rewrite its own history.
+- `src/session/compactor.rs` — the `Compactor` agent hook, the compaction
+  policy alone: once the last model call reaches 0.9 of the context, the same
+  model summarizes what it has already seen, and that summary is patched into
+  every later request of the turn (a `RequestPatch` reaches only the call it is
+  made for); the tokens a dead run tallied are forgotten, so they never make
+  the next turn summarize their own summary. The summary request repeats the
+  agent's own preamble and tool definitions and continues the just-processed
+  transcript, so prompt caching prefills the ask alone; the cut never orphans a
+  tool result from its call. Every summary is reported to the session's
+  `Recorder`, which logs it on the very cut the live request replaces.
+- `src/session/recorder.rs` — the session log and the live history in one
+  agent hook: the run's one writer and the history's one owner. Each
+  `on_completion_call` archives the messages the call newly sees and mirrors
+  them into the live history; `on_run_settled` (which rig fires before the
+  stream's terminal item) logs the run's committed remainder and cuts the live
+  history on the run's last summary — so a crash never loses an archived
+  message, a line's timestamp is its write time, and the live history always
+  equals what the model last saw. A dead turn leaves its committed messages,
+  then the session's `turn_failed` line; a killed daemon leaves a partial turn
+  with no marker at all. Those committed messages also go on living in the
+  history — minus a last tool call left unanswered, which stays a display-only
+  line in the log, as a live history may never end on an unanswered call. The resume
+  invariant — a session's history rebuilds from its last `compaction` line's
+  summary plus the `message` lines after it, which is the live request's own
+  history. The file lives outside every sandbox, so no agent can rewrite its
+  own history.
+- `src/session/test_utils.rs` — the shared `#[cfg(test)]` fixtures — a self-cleaning `TestDir` for a session dir and a `TestAgent` mock-model agent wired with the production hook pair (`Probe` and other local fixtures stay in their owner's `mod tests`).
 - `src/jobs.rs` — one sequential croner loop — the earliest fire time goes
   first, fire times due during a run are replayed in order, so nothing
   overlaps or is skipped. A never-firing expression is fatal at startup; a

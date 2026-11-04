@@ -151,14 +151,15 @@ mod tests {
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
     use super::*;
+    use crate::session::test_utils::TestDir;
 
-    // pid-suffixed so parallel test runs cannot clash
-    fn test_dir(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("johnnie-spawn-test-{name}-{}", std::process::id()))
+    fn transcript_of(dir: &TestDir) -> String {
+        std::fs::read_to_string(dir.transcript())
+            .expect("the subagent archived its transcript to the session's dir")
     }
 
     fn subagent(
-        name: &str,
+        dir: &TestDir,
         turns: Vec<Vec<MockStreamEvent>>,
         toolset: Vec<ToolName>,
         depth: usize,
@@ -166,7 +167,7 @@ mod tests {
         let model = MockCompletionModel::from_stream_turns(turns).erase();
         SpawnAgent::new(&SessionFacts {
             id: Uuid::nil(),
-            dir: &test_dir(name),
+            dir: dir.path(),
             model: &model,
             context_size: 10_000,
             depth,
@@ -174,16 +175,11 @@ mod tests {
         })
     }
 
-    fn transcript_of(name: &str) -> String {
-        std::fs::read_to_string(test_dir(name).join("transcript.jsonl"))
-            .expect("the subagent archived its transcript to the session's dir")
-    }
-
     #[tokio::test]
     async fn returns_the_subagents_final_report() {
-        let _ = std::fs::remove_dir_all(test_dir("report"));
+        let dir = TestDir::new("report");
         let agent = subagent(
-            "report",
+            &dir,
             vec![vec![
                 MockStreamEvent::text("working"),
                 MockStreamEvent::text(" done"),
@@ -197,21 +193,25 @@ mod tests {
             tools: Vec::new(),
         };
         assert_eq!(agent.call(args).await.unwrap(), "working done");
-        let transcript = transcript_of("report");
+        let transcript = transcript_of(&dir);
         assert!(
             transcript.contains("\"type\":\"message\"")
                 && transcript.contains("do the thing")
                 && transcript.contains("working done")
-                && transcript.contains("\"parent\""),
+                && transcript.contains("\"parent_id\""),
             "the subagent's settled turn is archived, as its parent's child: \
              {transcript}"
         );
-        std::fs::remove_dir_all(test_dir("report")).expect("the test's dir is removable");
     }
 
     #[tokio::test]
     async fn a_blank_prompt_is_refused_without_a_subagent() {
-        let agent = subagent("blank", Vec::new(), ToolName::ALL.to_vec(), 0);
+        let agent = subagent(
+            &TestDir::new("blank"),
+            Vec::new(),
+            ToolName::ALL.to_vec(),
+            0,
+        );
         let args = SpawnAgentArgs {
             prompt: " \n ".into(),
             tools: Vec::new(),
@@ -227,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn a_subagent_at_the_maximum_depth_is_not_spawned() {
         let agent = subagent(
-            "depth",
+            &TestDir::new("depth"),
             Vec::new(),
             ToolName::ALL.to_vec(),
             MAX_SUBAGENT_DEPTH,
@@ -246,7 +246,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_tool_the_parent_lacks_is_refused_without_a_subagent() {
-        let agent = subagent("tools", Vec::new(), vec![ToolName::WebSearch], 0);
+        let agent = subagent(
+            &TestDir::new("tools"),
+            Vec::new(),
+            vec![ToolName::WebSearch],
+            0,
+        );
         let args = SpawnAgentArgs {
             prompt: "do the thing".into(),
             tools: vec![ToolName::RunBash],
@@ -270,7 +275,7 @@ mod tests {
     #[test]
     fn the_tools_parameter_offers_only_the_parents_own_tools() {
         let agent = subagent(
-            "schema",
+            &TestDir::new("schema"),
             Vec::new(),
             vec![ToolName::WebSearch, ToolName::SpawnAgent],
             0,
@@ -285,9 +290,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_subagent_reports_nothing() {
-        let _ = std::fs::remove_dir_all(test_dir("silent"));
+        let dir = TestDir::new("silent");
         let agent = subagent(
-            "silent",
+            &dir,
             vec![vec![MockStreamEvent::final_response_with_default_usage()]],
             ToolName::ALL.to_vec(),
             0,
@@ -301,9 +306,8 @@ mod tests {
             "The subagent finished without a final report."
         );
         assert!(
-            transcript_of("silent").contains("do the thing"),
+            transcript_of(&dir).contains("do the thing"),
             "a silent turn's prompt still reaches the log"
         );
-        std::fs::remove_dir_all(test_dir("silent")).expect("the test's dir is removable");
     }
 }
