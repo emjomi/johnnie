@@ -1,7 +1,7 @@
-use std::{io, path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 
 use johnnie::home;
-use rig::tool::PortableTool;
+use rig::tool::{PortableTool, ToolExecutionError};
 
 use super::TOOL_OUTPUT_LIMIT;
 
@@ -30,7 +30,7 @@ impl PortableTool for RunBash {
 
     type Args = RunBashArgs;
     type Output = String;
-    type Error = io::Error;
+    type Error = ToolExecutionError;
 
     fn description(&self) -> String {
         "Execute a bash command in a sandbox: read-only filesystem except /tmp \
@@ -44,7 +44,9 @@ impl PortableTool for RunBash {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        tokio::fs::create_dir_all(&self.workspace).await?;
+        tokio::fs::create_dir_all(&self.workspace)
+            .await
+            .map_err(ToolExecutionError::from_error)?;
         let child = tokio::process::Command::new("bwrap")
             .args(["--ro-bind", "/", "/"])
             .args(["--bind", &self.workspace.to_string_lossy(), "/tmp"])
@@ -61,7 +63,13 @@ impl PortableTool for RunBash {
             ])
             .arg("--clearenv")
             .args(["--setenv", "PATH", SANDBOX_PATH])
-            .args(["--setenv", "HOME", &home()?.to_string_lossy()])
+            .args([
+                "--setenv",
+                "HOME",
+                &home()
+                    .map_err(ToolExecutionError::from_error)?
+                    .to_string_lossy(),
+            ])
             .args(["--setenv", "TMPDIR", "/tmp"])
             .args(["--chdir", "/tmp"])
             .arg("--")
@@ -71,19 +79,21 @@ impl PortableTool for RunBash {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // dropping the child (a timeout, or a dropped tool call) SIGKILLs it,
-            // and bwrap is its pid namespace's init, so the whole process tree
-            // dies with it
+            // bwrap is its pid namespace's init, so dropping the child — on a
+            // timeout, or a dropped tool call — SIGKILLs the whole tree with it
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(ToolExecutionError::from_error)?;
 
+        // a command's failed exit stays an `Ok` result below — the tool ran;
+        // only a call that never got its answer fails
         let output = match tokio::time::timeout(RUN_BASH_TIMEOUT, child.wait_with_output()).await {
-            Ok(output) => output?,
+            Ok(output) => output.map_err(ToolExecutionError::from_error)?,
             Err(_) => {
-                return Ok(format!(
+                return Err(ToolExecutionError::timeout(format!(
                     "Command killed after a {}s timeout.",
                     RUN_BASH_TIMEOUT.as_secs()
-                ));
+                )));
             }
         };
 

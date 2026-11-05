@@ -6,9 +6,12 @@ use std::{
 
 use dom_query::Document;
 use reqwest::header::{CONTENT_TYPE, USER_AGENT};
-use rig::tool::PortableTool;
+use rig::tool::{PortableTool, ToolExecutionError, ToolOutput};
 
-use super::{COMMON_USER_AGENT, TOOL_OUTPUT_LIMIT, WEB_CLIENT, web_timeout_message};
+use super::{
+    COMMON_USER_AGENT, MAX_CONTENT_BYTES, WEB_CLIENT, carried_image_types, media_output, paginate,
+    web_error, web_status_error,
+};
 
 const WEB_FETCH_TTL: Duration = Duration::from_mins(10);
 
@@ -30,14 +33,13 @@ impl CachedPage {
 pub struct WebFetchArgs {
     /// The webpage URL to fetch content from.
     url: String,
-    /// Character offset to start reading from (default: 0)
+    /// Character offset to start reading from (default is 0).
     start_index: Option<usize>,
 }
 
 pub struct WebFetch;
 
-// a cache hit re-arms the page's TTL, so paging through a page never re-fetches
-// it
+// a hit re-arms the page's TTL, so paging through a page never re-fetches it
 fn cached_page(url: &str) -> Option<Arc<str>> {
     WEB_FETCH_CACHE
         .lock()
@@ -50,15 +52,30 @@ fn cached_page(url: &str) -> Option<Arc<str>> {
         })
 }
 
-// every insert first sweeps the expired pages, an insert being the only chance
-// the map ever gets to shrink
+// how a text page is read, by the content type its server claimed
+fn convert_page(content_type: &str, text: &str) -> String {
+    if content_type.starts_with("text/plain") {
+        text.to_string()
+    } else if content_type.starts_with("application/json") {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|json| serde_json::to_string_pretty(&json).ok())
+            .unwrap_or_else(|| text.to_string())
+    } else {
+        Document::from(text.to_string())
+            .md(Some(&["script", "style", "nav", "header", "footer"]))
+            .to_string()
+    }
+}
+
+// the map only ever shrinks here, so every insert first sweeps the expired pages
 fn cache_page(url: &str, content: String) {
     let mut pages = WEB_FETCH_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     pages.retain(|_, page| page.is_fresh());
     pages.insert(
-        url.to_owned(),
+        url.to_string(),
         CachedPage {
             content: content.into(),
             last_seen: Instant::now(),
@@ -70,11 +87,15 @@ impl PortableTool for WebFetch {
     const NAME: &'static str = "web_fetch";
 
     type Args = WebFetchArgs;
-    type Output = String;
-    type Error = reqwest::Error;
+    type Output = ToolOutput;
+    type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Fetch and extract the main text content from a webpage.".to_string()
+        format!(
+            "Fetch content from a web page. \
+            Supports text-based web pages and images ({}).",
+            carried_image_types()
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -83,22 +104,22 @@ impl PortableTool for WebFetch {
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         if let Some(content) = cached_page(&args.url) {
-            return Ok(paginate(&content, args.start_index));
+            return Ok(ToolOutput::text(paginate(&content, args.start_index)));
         }
 
-        let response = match WEB_CLIENT
+        let mut response = match WEB_CLIENT
             .get(&args.url)
             .header(USER_AGENT, COMMON_USER_AGENT)
             .send()
             .await
         {
             Ok(response) => response,
-            Err(err) => return web_timeout_message(&err).ok_or(err),
+            Err(err) => return Err(web_error(err)),
         };
         let status = response.status();
 
         if !status.is_success() {
-            return Ok(format!("Request failed: {status}"));
+            return Err(web_status_error(status));
         }
 
         let content_type = response
@@ -107,55 +128,42 @@ impl PortableTool for WebFetch {
             .and_then(|value| value.to_str().ok())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let body = match response.text().await {
-            Ok(body) => body,
-            Err(err) => return web_timeout_message(&err).ok_or(err),
-        };
+        // no body may outgrow the shared limit — a declared length is refused
+        // before it is downloaded, a chunked one dropped the moment it streams
+        // past the cap
+        if let Some(len) = response
+            .content_length()
+            .filter(|len| *len > MAX_CONTENT_BYTES)
+        {
+            return Ok(ToolOutput::text(format!(
+                "The page is {len} bytes, over the {MAX_CONTENT_BYTES}-byte fetch limit."
+            )));
+        }
+        let mut body = Vec::new();
+        loop {
+            let Some(chunk) = response.chunk().await.map_err(web_error)? else {
+                break;
+            };
+            body.extend_from_slice(&chunk);
+            if body.len() as u64 > MAX_CONTENT_BYTES {
+                return Ok(ToolOutput::text(format!(
+                    "The page grew past the {MAX_CONTENT_BYTES}-byte fetch limit while downloading."
+                )));
+            }
+        }
 
-        let content = if content_type.starts_with("text/plain") {
-            body
-        } else if content_type.starts_with("application/json") {
-            serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|json| serde_json::to_string_pretty(&json).ok())
-                .unwrap_or(body)
-        } else {
-            Document::from(body)
-                .md(Some(&["script", "style", "nav", "header", "footer"]))
-                .to_string()
+        // the bytes' sniff outranks the claimed content type, and a sniffed
+        // image reaches the model whole — never paged, so never cached
+        if let Some(media) = media_output(&body) {
+            return Ok(media);
+        }
+        let content = match std::str::from_utf8(&body) {
+            Ok(text) => convert_page(&content_type, text),
+            Err(_) => "This undecodable binary file cannot be shown.".to_string(),
         };
-
         let page = paginate(&content, args.start_index);
         cache_page(&args.url, content);
-        Ok(page)
-    }
-}
-
-fn paginate(content: &str, start_index: Option<usize>) -> String {
-    let total = content.chars().count();
-    let start = start_index.unwrap_or(0);
-
-    if start >= total {
-        return format!(
-            "Nothing to read at start_index {start}: the document has {total} characters."
-        );
-    }
-
-    let page: String = content
-        .chars()
-        .skip(start)
-        .take(TOOL_OUTPUT_LIMIT)
-        .collect();
-    let end = start + page.chars().count();
-
-    if end == total {
-        page
-    } else {
-        format!(
-            "Webpage content too long. Pass `start_index={end}` to continue. \
-            Characters {start}-{} of {total}:\n\n{page}",
-            end - 1,
-        )
+        Ok(ToolOutput::text(page))
     }
 }
 
@@ -164,64 +172,41 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CachedPage, TOOL_OUTPUT_LIMIT, WEB_FETCH_CACHE, WEB_FETCH_TTL, cache_page, cached_page,
-        paginate,
+        CachedPage, WEB_FETCH_CACHE, WEB_FETCH_TTL, cache_page, cached_page, convert_page,
     };
 
-    fn doc(chars: usize) -> String {
-        (0..chars)
-            .map(|i| (b'a' + (i % 26) as u8) as char)
-            .collect()
-    }
-
-    fn body(page: &str) -> &str {
-        page.split_once(":\n\n").map_or(page, |(_, body)| body)
+    #[test]
+    fn a_plain_page_is_its_own_markdown() {
+        assert_eq!(
+            convert_page("text/plain; charset=utf-8", "plain  text"),
+            "plain  text"
+        );
     }
 
     #[test]
-    fn content_up_to_the_limit_comes_back_untouched() {
-        let content = doc(TOOL_OUTPUT_LIMIT);
-        assert_eq!(paginate(&content, None), content);
+    fn a_json_page_comes_back_pretty_printed() {
+        assert_eq!(
+            convert_page("application/json", r#"{"a":1,"b":[2,3]}"#),
+            "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}"
+        );
     }
 
     #[test]
-    fn a_cut_page_points_at_the_next_start_index() {
-        let content = doc(TOOL_OUTPUT_LIMIT * 3);
-        let page = paginate(&content, Some(0));
-        assert_eq!(body(&page).chars().count(), TOOL_OUTPUT_LIMIT);
+    fn an_unparsable_json_page_comes_back_as_it_was() {
+        assert_eq!(convert_page("application/json", "{oops"), "{oops");
+    }
+
+    #[test]
+    fn an_html_page_becomes_markdown() {
+        let page = convert_page(
+            "text/html; charset=utf-8",
+            "<h1>Title</h1><p>Body <strong>bold</strong></p><script>evil()</script>",
+        );
         assert!(
-            page.starts_with(&format!(
-                "Webpage content too long. Pass `start_index={TOOL_OUTPUT_LIMIT}` to \
-                continue. Characters 0-{} of {}:",
-                TOOL_OUTPUT_LIMIT - 1,
-                TOOL_OUTPUT_LIMIT * 3
-            )),
+            page.contains("Title") && page.contains("Body") && page.contains("bold"),
             "{page}"
         );
-    }
-
-    #[test]
-    fn the_last_page_carries_no_hint() {
-        let content = doc(TOOL_OUTPUT_LIMIT * 3 + 10);
-        let last = paginate(&content, Some(TOOL_OUTPUT_LIMIT * 3));
-        assert_eq!(last.chars().count(), 10, "the whole document came back");
-        assert!(!last.contains("start_index"), "{last}");
-    }
-
-    #[test]
-    fn a_start_index_at_or_past_the_end_is_reported_as_nothing_to_read() {
-        assert_eq!(
-            paginate(&doc(100), Some(100)),
-            "Nothing to read at start_index 100: the document has 100 characters."
-        );
-        assert_eq!(
-            paginate(&doc(100), Some(500)),
-            "Nothing to read at start_index 500: the document has 100 characters."
-        );
-        assert_eq!(
-            paginate("", None),
-            "Nothing to read at start_index 0: the document has 0 characters."
-        );
+        assert!(!page.contains('<') && !page.contains("evil"), "{page}");
     }
 
     // These tests share the one static map, so each works under its own url.
@@ -236,7 +221,7 @@ mod tests {
     #[test]
     fn an_expired_page_is_a_miss_and_the_next_insert_forgets_it() {
         WEB_FETCH_CACHE.lock().unwrap().insert(
-            "http://expired".to_owned(),
+            "http://expired".to_string(),
             CachedPage {
                 content: "x".repeat(10).into(),
                 last_seen: Instant::now() - WEB_FETCH_TTL * 2,
@@ -270,25 +255,5 @@ mod tests {
 
         let read_at = WEB_FETCH_CACHE.lock().unwrap()["http://read"].last_seen;
         assert!(read_at > fetched_at, "the read did not re-arm the TTL");
-    }
-
-    #[test]
-    fn consecutive_pages_cover_the_document_without_gaps_or_multibyte_splits() {
-        let content = "привет мир ".repeat(3000);
-        let total = content.chars().count();
-        let (mut cursor, mut pages) = (0, 0);
-        let mut glued = String::new();
-
-        while cursor < total {
-            let page = paginate(&content, Some(cursor));
-            let page = body(&page);
-            assert!(page.chars().count() <= TOOL_OUTPUT_LIMIT, "page {pages}");
-            glued.push_str(page);
-            cursor += page.chars().count();
-            pages += 1;
-        }
-
-        assert_eq!(glued, content, "the pages do not rebuild the document");
-        assert_eq!(pages, total.div_ceil(TOOL_OUTPUT_LIMIT));
     }
 }

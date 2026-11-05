@@ -197,7 +197,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::session::test_utils::{PREAMBLE, TestAgent};
+    use crate::test_utils::{PREAMBLE, TestAgent};
 
     fn scripted_turns(events: &[(&str, u64)]) -> Vec<Vec<MockStreamEvent>> {
         events

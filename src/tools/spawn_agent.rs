@@ -151,7 +151,7 @@ mod tests {
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
     use super::*;
-    use crate::session::test_utils::TestDir;
+    use crate::test_utils::TestDir;
 
     fn transcript_of(dir: &TestDir) -> String {
         std::fs::read_to_string(dir.transcript())

@@ -1,7 +1,5 @@
-mod compactor;
-mod recorder;
-#[cfg(test)]
-pub mod test_utils;
+pub mod compactor;
+pub mod recorder;
 
 use std::{
     env, io,
@@ -249,7 +247,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::session::test_utils::TestDir;
+    use crate::test_utils::TestDir;
     use crate::tools::ToolName;
 
     #[derive(Default)]

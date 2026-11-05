@@ -3,9 +3,9 @@ use reqwest::{
     StatusCode,
     header::{ACCEPT, ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT},
 };
-use rig::tool::PortableTool;
+use rig::tool::{PortableTool, ToolExecutionError};
 
-use super::{COMMON_USER_AGENT, WEB_CLIENT, web_timeout_message};
+use super::{COMMON_USER_AGENT, WEB_CLIENT, web_error, web_status_error};
 
 const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 
@@ -22,7 +22,7 @@ impl PortableTool for WebSearch {
 
     type Args = WebSearchArgs;
     type Output = String;
-    type Error = reqwest::Error;
+    type Error = ToolExecutionError;
 
     fn description(&self) -> String {
         "Search the web via DuckDuckGo and return a list of results with titles, URLs, and snippets.".to_string()
@@ -48,22 +48,22 @@ impl PortableTool for WebSearch {
             .await
         {
             Ok(response) => response,
-            Err(err) => return web_timeout_message(&err).ok_or(err),
+            Err(err) => return Err(web_error(err)),
         };
 
         let status = response.status();
         if status == StatusCode::ACCEPTED {
-            return Ok(
-                "DuckDuckGo blocked the request as a bot. Try again in a few minutes.".to_string(),
-            );
+            return Err(ToolExecutionError::rate_limited(
+                "DuckDuckGo blocked the request as a bot. Try again in a few minutes.",
+            ));
         }
         if !status.is_success() {
-            return Ok(format!("Request failed: {status}"));
+            return Err(web_status_error(status));
         }
 
         let body = match response.text().await {
             Ok(body) => body,
-            Err(err) => return web_timeout_message(&err).ok_or(err),
+            Err(err) => return Err(web_error(err)),
         };
         let results = Document::from(body)
             .select(".links_main")

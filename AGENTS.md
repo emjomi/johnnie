@@ -103,7 +103,7 @@ the parent's dir, one level deeper).
   summary plus the `message` lines after it, which is the live request's own
   history. The file lives outside every sandbox, so no agent can rewrite its
   own history.
-- `src/session/test_utils.rs` — the shared `#[cfg(test)]` fixtures — a self-cleaning `TestDir` for a session dir and a `TestAgent` mock-model agent wired with the production hook pair (`Probe` and other local fixtures stay in their owner's `mod tests`).
+- `src/test_utils.rs` — the crate's shared `#[cfg(test)]` fixtures — a self-cleaning `TestDir` (a session dir in session tests, any fixture dir in tool tests) and a `TestAgent` mock-model agent wired with the production hook pair (`Probe` and other local fixtures stay in their owner's `mod tests`).
 - `src/jobs.rs` — one sequential croner loop — the earliest fire time goes
   first, fire times due during a run are replayed in order, so nothing
   overlaps or is skipped. A never-firing expression is fatal at startup; a
@@ -111,7 +111,17 @@ the parent's dir, one level deeper).
 - `src/tools.rs` — the `ToolName` registry — `register(server, facts)` bakes a
   session's `SessionFacts` (id, dir, model, context size, depth, toolset) into
   the tools that need one, and the shared `WEB_CLIENT`'s timeouts keep a hung
-  web request from ever holding a session task or the jobs scheduler.
+  web request from ever holding a session task or the jobs scheduler; it also
+  hosts the media sniffing `read_file` and `web_fetch` share — `media_output`
+  on `infer`'s magic-byte matchers (what it types as text stays text, an image
+  only becomes a model-visible image when it is one of the four types the
+  endpoint renders — the image types rig knows beyond them, SVG and HEIC/HEIF,
+  would fail the completion as data URLs, so they are named in their note like
+  any other media), the one `paginate` page format, and `MAX_CONTENT_BYTES` —
+  the size both readers refuse whole, by size alone, before reading or
+  downloading it; both tools' descriptions spell their image list from
+  `CARRIED_IMAGE_TYPES`, so what the model reads can never drift from what the
+  sniffer carries.
 - `src/tools/*.rs` — one `rig::tool::PortableTool` unit struct (or a struct
   holding its session facts) per file; `Args` field doc comments are the JSON
   schema descriptions the model sees.
@@ -121,10 +131,23 @@ the parent's dir, one level deeper).
 
 ## Tools
 
+- `read_file` — reads a regular file at any path the daemon can (`~/` expands); a
+  directory, device or pipe is refused as `invalid_args` and a missing path as
+  `not_found`, since a `read` on a device or pipe would never finish. Media is
+  sniffed from the file's bytes, never its name, by the `media_output`
+  `web_fetch` shares:
+  a sniffed image the endpoint renders (JPEG, PNG, GIF, WebP) comes back as an
+  image part the model sees (whole, never resized or cut), any other sniffed
+  media and undecodable binary answer as an `Ok` note naming the type, text
+  comes back in `TOOL_OUTPUT_LIMIT` character pages through the shared
+  `paginate` (empty content included), and a regular file larger than
+  `MAX_CONTENT_BYTES` is refused by its metadata alone — never read — as an
+  `Ok` note naming its byte size.
 - `run_bash` — bash via `bwrap` — whole filesystem read-only, the session's
   `workspace/` (the sandbox's `/tmp` and cwd, shared with its subagents) the
   only writable place, no network, env cleared. A timeout kills the whole
-  process tree, and the result says so.
+  process tree and fails the call as `timeout`; a command's own failed exit
+  stays an `Ok` result — the tool ran, the command did not.
 - `spawn_agent` — a full subagent session one generation down, over `Oneshot`,
   sharing the parent's dir; its final report is the tool result. Refused for
   an empty prompt, at depth ≥ `MAX_SUBAGENT_DEPTH`, or for a tool outside the
@@ -132,12 +155,23 @@ the parent's dir, one level deeper).
   the caller's own tools). The subagent runs in a separate task, aborted if
   the call is dropped, so neither a panic nor a vanished caller can harm the
   daemon.
-- `web_fetch` — HTML becomes markdown via `dom_query`; a non-2xx or a timeout
-  answers as an `Ok` message. A fetched page is converted once and cached
-  process-wide; a read re-arms the TTL, so paging with `start_index` never
-  re-fetches; failures are never cached.
+- `web_fetch` — HTML becomes markdown via `dom_query`; a sniffed image — the
+  bytes outrank the `Content-Type` the server claimed — comes back whole as an
+  image part the model sees, and sniffed non-image media and an undecodable
+  binary as an `Ok` note naming the type. A timeout answers as
+  `timeout`, a connect failure as `network`, and a non-2xx as the kind its
+  status names (`not_found` 404/410, `rate_limited` 429, `permission_denied`
+  401/403, `provider` 5xx, else `other`).
+  A body over `MAX_CONTENT_BYTES` never fills RAM either: a declared length is
+  refused before downloading, a chunked one is dropped as it streams past the
+  cap, both as an `Ok` note. A text page is converted once by `convert_page`,
+  its claimed content type naming the reading (plain as is, json pretty-printed,
+  html to markdown), and the copy is cached process-wide; a read re-arms the
+  TTL, so paging with `start_index` never re-fetches; images, over-cap bodies
+  and failures are never cached.
 - `web_search` — the DuckDuckGo HTML endpoint; numbered results; a bot block
-  (202) and a timeout answer as `Ok` messages.
+  (202) answers as `rate_limited`, a timeout as `timeout`, a connect failure
+  as `network`.
 
 ## Conventions
 

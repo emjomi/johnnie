@@ -2,6 +2,8 @@ mod channels;
 mod config;
 mod jobs;
 mod session;
+#[cfg(test)]
+mod test_utils;
 mod tools;
 
 use anyhow::Result;

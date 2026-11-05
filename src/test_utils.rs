@@ -9,12 +9,12 @@ use rig::{
 };
 use uuid::Uuid;
 
-use super::{TRANSCRIPT, compactor::Compactor, recorder::Recorder};
+use crate::session::{TRANSCRIPT, compactor::Compactor, recorder::Recorder};
 
 pub const PREAMBLE: &str = "the preamble";
 
-// a self-cleaning temp dir standing in for a session's real dir, pid-suffixed
-// so parallel test runs cannot clash
+// a fixture dir removed on drop and re-made on creation, pid-suffixed so
+// concurrent test runs cannot clash
 pub struct TestDir(PathBuf);
 
 impl TestDir {
@@ -39,8 +39,25 @@ impl Drop for TestDir {
     }
 }
 
-// an agent with the production hook pair over mock models: `calls` scripts the
-// agent's model, `summaries` the compactor's; the dir drops with the fixture
+// a 1x1 lossless PNG, the smallest real image `read_file`/`web_fetch` can sniff
+pub const PNG_1PX: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0xf5, 0x69, 0x0d, 0x0a, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', b'\xae', b'4', b'2',
+    b'6',
+];
+
+// the smallest input `infer` types as mp4 (ftyp isom) — a faithful magic-byte
+// stub, far too short for any real player
+pub const MP4_STUB: &[u8] = b"\0\0\0\x18ftypisom";
+
+// a 16-byte ftyp box with the heic brand — an image `infer` sniffs, which the
+// endpoint cannot render
+pub const HEIF_STUB: &[u8] = b"\0\0\0\x10ftypheic\0\0\0\0";
+
+// an agent with the production hook pair over mock models — `calls` scripts
+// the agent's model, `summaries` the compactor's
 pub struct TestAgent {
     pub dir: TestDir,
     pub agent: Agent,

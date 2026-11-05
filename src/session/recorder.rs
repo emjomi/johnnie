@@ -294,7 +294,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::session::test_utils::{TestAgent, TestDir};
+    use crate::test_utils::{TestAgent, TestDir};
 
     fn read(log: &Path) -> Vec<String> {
         std::fs::read_to_string(log)
