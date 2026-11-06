@@ -1,8 +1,11 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use rig::tool::{PortableTool, ToolExecutionError, ToolOutput};
 
-use super::{MAX_CONTENT_BYTES, carried_image_types, media_output, paginate};
+use super::{MAX_CONTENT_BYTES, SANDBOX_WORKSPACE, carried_image_types, media_output, paginate};
 use johnnie::home;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -13,16 +16,30 @@ pub struct ReadFileArgs {
     start_index: Option<usize>,
 }
 
-pub struct ReadFile;
+pub struct ReadFile {
+    workspace: PathBuf,
+}
 
-// only `~` and `~/…` expand — a `~user` path stays plain
-fn expand_tilde(path: &str) -> io::Result<PathBuf> {
-    if path == "~" {
-        home()
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        Ok(home()?.join(rest))
-    } else {
-        Ok(PathBuf::from(path))
+impl ReadFile {
+    pub fn new(workspace: PathBuf) -> Self {
+        Self { workspace }
+    }
+
+    // `~` is the user's home, `SANDBOX_WORKSPACE` and relative paths the session
+    // workspace; `strip_prefix` matches whole components, so `~user/x` joins the
+    // workspace as a plain relative path rather than expanding to the home
+    fn resolve(&self, path: &str) -> io::Result<PathBuf> {
+        let path = Path::new(path);
+        if let Ok(rest) = path.strip_prefix("~") {
+            return Ok(home()?.join(rest));
+        }
+        if let Ok(rest) = path.strip_prefix(SANDBOX_WORKSPACE) {
+            return Ok(self.workspace.join(rest));
+        }
+        if path.is_relative() {
+            return Ok(self.workspace.join(path));
+        }
+        Ok(path.to_path_buf())
     }
 }
 
@@ -36,6 +53,8 @@ impl PortableTool for ReadFile {
     fn description(&self) -> String {
         format!(
             "Read the contents of a file. \
+            `~` points at the user's home, `{SANDBOX_WORKSPACE}` and relative \
+            paths at the session's persistent workspace. \
             Supports text files and images ({}).",
             carried_image_types()
         )
@@ -46,7 +65,9 @@ impl PortableTool for ReadFile {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        let path = expand_tilde(&args.path).map_err(ToolExecutionError::from_error)?;
+        let path = self
+            .resolve(&args.path)
+            .map_err(ToolExecutionError::from_error)?;
         // metadata first — a `read` would block forever on a FIFO and never
         // reach EOF on a device like /dev/zero
         match tokio::fs::metadata(&path).await {
@@ -54,7 +75,7 @@ impl PortableTool for ReadFile {
                 if meta.len() > MAX_CONTENT_BYTES {
                     return Ok(ToolOutput::text(format!(
                         "{} is {} bytes, over the {}-byte read limit.",
-                        path.display(),
+                        args.path,
                         meta.len(),
                         MAX_CONTENT_BYTES
                     )));
@@ -63,19 +84,19 @@ impl PortableTool for ReadFile {
             Ok(meta) if meta.is_dir() => {
                 return Err(ToolExecutionError::invalid_args(format!(
                     "{} is a directory, not a file.",
-                    path.display()
+                    args.path
                 )));
             }
             Ok(_) => {
                 return Err(ToolExecutionError::invalid_args(format!(
                     "{} is not a regular file.",
-                    path.display()
+                    args.path
                 )));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(ToolExecutionError::not_found(format!(
                     "{} not found.",
-                    path.display()
+                    args.path
                 )));
             }
             Err(err) => return Err(ToolExecutionError::from_error(err)),
@@ -98,43 +119,44 @@ impl PortableTool for ReadFile {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadFile, ReadFileArgs, expand_tilde};
+    use super::{ReadFile, ReadFileArgs};
     use crate::test_utils::{MP4_STUB, PNG_1PX, TestDir};
-    use crate::tools::{MAX_CONTENT_BYTES, TOOL_OUTPUT_LIMIT};
+    use crate::tools::{MAX_CONTENT_BYTES, SANDBOX_WORKSPACE, TOOL_OUTPUT_LIMIT};
     use johnnie::home;
     use rig::{
         message::{DocumentSourceKind, ImageMediaType, ToolResultContent},
         tool::{PortableTool, ToolErrorKind, ToolExecutionError, ToolOutput},
     };
 
-    fn fixture(slug: &str, bytes: &[u8]) -> (TestDir, std::path::PathBuf) {
+    // files are asked for through the `SANDBOX_WORKSPACE` view, so every
+    // `call` here also exercises the mapping
+    fn fixture(slug: &str, bytes: &[u8]) -> (TestDir, ReadFile, String) {
         let dir = TestDir::new(&format!("read_file-{slug}"));
-        let path = dir.path().join(slug);
-        std::fs::create_dir_all(dir.path()).unwrap();
-        std::fs::write(&path, bytes).unwrap();
-        (dir, path)
+        std::fs::write(dir.path().join(slug), bytes).unwrap();
+        let tool = ReadFile::new(dir.path().to_path_buf());
+        (dir, tool, format!("{SANDBOX_WORKSPACE}/{slug}"))
     }
 
-    fn args(path: &std::path::Path) -> ReadFileArgs {
+    fn args(path: &str) -> ReadFileArgs {
         ReadFileArgs {
-            path: path.display().to_string(),
+            path: path.to_string(),
             start_index: None,
         }
     }
 
-    async fn read(path: &std::path::Path) -> ToolOutput {
-        ReadFile.call(args(path)).await.unwrap()
+    async fn read(tool: &ReadFile, path: &str) -> ToolOutput {
+        tool.call(args(path)).await.unwrap()
     }
 
-    async fn read_err(path: &std::path::Path) -> ToolExecutionError {
-        ReadFile.call(args(path)).await.unwrap_err()
+    async fn read_err(tool: &ReadFile, path: &str) -> ToolExecutionError {
+        tool.call(args(path)).await.unwrap_err()
     }
 
     #[tokio::test]
     async fn an_image_comes_back_as_one_image_block() {
-        let (_dir, path) = fixture("image.png", PNG_1PX);
+        let (_dir, tool, path) = fixture("image.png", PNG_1PX);
 
-        let output = read(&path).await;
+        let output = read(&tool, &path).await;
         let content = output.as_content();
         assert_eq!(content.len(), 1, "{content:?}");
         assert!(
@@ -148,16 +170,16 @@ mod tests {
 
     #[tokio::test]
     async fn text_comes_back_as_one_untouched_page() {
-        let (_dir, path) = fixture("text.txt", b"hello world");
+        let (_dir, tool, path) = fixture("text.txt", b"hello world");
 
-        assert_eq!(read(&path).await.as_text(), Some("hello world"));
+        assert_eq!(read(&tool, &path).await.as_text(), Some("hello world"));
     }
 
     #[tokio::test]
     async fn a_long_text_file_pages_through_paginate() {
-        let (_dir, path) = fixture("long.txt", "a".repeat(TOOL_OUTPUT_LIMIT + 10).as_bytes());
+        let (_dir, tool, path) = fixture("long.txt", "a".repeat(TOOL_OUTPUT_LIMIT + 10).as_bytes());
 
-        let text = read(&path).await;
+        let text = read(&tool, &path).await;
         assert!(
             text.as_text()
                 .unwrap()
@@ -170,9 +192,9 @@ mod tests {
     #[tokio::test]
     async fn a_file_over_the_read_limit_is_refused_by_size_alone() {
         // written for real, one byte past the cap, so the refusal arrives without a read
-        let (_dir, path) = fixture("huge", &vec![b'a'; MAX_CONTENT_BYTES as usize + 1]);
+        let (_dir, tool, path) = fixture("huge", &vec![b'a'; MAX_CONTENT_BYTES as usize + 1]);
 
-        let text = read(&path).await;
+        let text = read(&tool, &path).await;
         let text = text.as_text().unwrap();
         assert!(
             text.contains(&format!(
@@ -186,50 +208,84 @@ mod tests {
 
     #[tokio::test]
     async fn a_binary_named_file_answers_with_its_sniffed_type() {
-        let (_dir, path) = fixture("clip.mp4", MP4_STUB);
+        let (_dir, tool, path) = fixture("clip.mp4", MP4_STUB);
 
-        let text = read(&path).await;
+        let text = read(&tool, &path).await;
         let text = text.as_text().unwrap();
         assert!(text.contains("video/mp4"), "{text}");
     }
 
     #[tokio::test]
     async fn a_device_a_directory_and_a_missing_file_answer_as_their_error_kinds() {
+        let dir = TestDir::new("read_file-errors");
+        let tool = ReadFile::new(dir.path().to_path_buf());
+
         // a read here would never finish, so it must fail before it starts
-        let device = read_err(std::path::Path::new("/dev/null")).await;
+        let device = read_err(&tool, "/dev/null").await;
         assert_eq!(device.kind(), ToolErrorKind::InvalidArgs, "{device}");
         assert!(
             device.to_string().contains("not a regular file"),
             "{device}"
         );
 
-        let directory = read_err(std::path::Path::new(&std::env::temp_dir())).await;
+        // `SANDBOX_WORKSPACE` itself is the workspace — still a directory
+        let directory = read_err(&tool, SANDBOX_WORKSPACE).await;
         assert_eq!(directory.kind(), ToolErrorKind::InvalidArgs, "{directory}");
         assert!(
             directory.to_string().contains("is a directory"),
             "{directory}"
         );
 
-        let missing = read_err(std::path::Path::new("/nonexistent-johnnie-read_file/nope")).await;
+        let missing = read_err(&tool, &format!("{SANDBOX_WORKSPACE}/nope")).await;
         assert_eq!(missing.kind(), ToolErrorKind::NotFound, "{missing}");
-        assert!(missing.to_string().contains("not found"), "{missing}");
+        assert!(
+            missing
+                .to_string()
+                .contains(&format!("{SANDBOX_WORKSPACE}/nope not found")),
+            "{missing}"
+        );
     }
 
-    #[tokio::test]
-    async fn tilde_expands_to_the_users_home() {
+    #[test]
+    fn the_home_and_workspace_views_resolve_and_plain_paths_stay_plain() {
         let home = home().unwrap();
+        let workspace = std::path::PathBuf::from("/test-workspace");
+        let tool = ReadFile::new(workspace.clone());
+
+        assert_eq!(tool.resolve("~").unwrap(), home);
         assert_eq!(
-            expand_tilde("~/projects/x").unwrap(),
+            tool.resolve("~/projects/x").unwrap(),
             home.join("projects/x")
         );
-        assert_eq!(expand_tilde("~").unwrap(), home);
+        // a doubled slash never lifts a path out of the home it names
         assert_eq!(
-            expand_tilde("/tmp/x").unwrap(),
-            std::path::PathBuf::from("/tmp/x")
+            tool.resolve("~//projects/x").unwrap(),
+            home.join("projects/x")
+        );
+        // `SANDBOX_WORKSPACE` is the sandbox view of the session workspace
+        assert_eq!(tool.resolve(SANDBOX_WORKSPACE).unwrap(), workspace);
+        assert_eq!(
+            tool.resolve(&format!("{SANDBOX_WORKSPACE}/tools/a.sh"))
+                .unwrap(),
+            workspace.join("tools/a.sh")
         );
         assert_eq!(
-            expand_tilde("~user/x").unwrap(),
-            std::path::PathBuf::from("~user/x")
+            tool.resolve(&format!("{SANDBOX_WORKSPACE}//tools/a.sh"))
+                .unwrap(),
+            workspace.join("tools/a.sh")
+        );
+        // a relative path starts in the workspace too, and `~user/x` is just
+        // such a path, never a home reference
+        assert_eq!(tool.resolve("a.sh").unwrap(), workspace.join("a.sh"));
+        assert_eq!(tool.resolve("~user/x").unwrap(), workspace.join("~user/x"));
+        // everything else stays a plain host path, even beside the workspace
+        assert_eq!(
+            tool.resolve(&format!("{SANDBOX_WORKSPACE}foo")).unwrap(),
+            std::path::PathBuf::from(format!("{SANDBOX_WORKSPACE}foo"))
+        );
+        assert_eq!(
+            tool.resolve("/etc/hosts").unwrap(),
+            std::path::PathBuf::from("/etc/hosts")
         );
     }
 }

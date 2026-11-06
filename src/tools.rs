@@ -24,6 +24,10 @@ use uuid::Uuid;
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const TOOL_OUTPUT_LIMIT: usize = 16_000;
 
+// the path the session workspace is known by inside the sandbox —
+// `run_bash` binds it there, `read_file` maps paths under it back
+pub const SANDBOX_WORKSPACE: &str = "/tmp";
+
 // both readers read a whole file or page before sniffing it, so anything
 // larger is refused by size alone — a sniffed image lives on as base64 in
 // every later request through the history, and a text body this large could
@@ -189,7 +193,7 @@ impl ToolName {
 
     pub fn register(self, server: ToolServer, facts: &SessionFacts) -> ToolServer {
         match self {
-            Self::ReadFile => server.tool(read_file::ReadFile),
+            Self::ReadFile => server.tool(read_file::ReadFile::new(facts.workspace())),
             Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace())),
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),

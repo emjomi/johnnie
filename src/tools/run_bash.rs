@@ -3,7 +3,7 @@ use std::{path::PathBuf, process::Stdio, time::Duration};
 use johnnie::home;
 use rig::tool::{PortableTool, ToolExecutionError};
 
-use super::TOOL_OUTPUT_LIMIT;
+use super::{SANDBOX_WORKSPACE, TOOL_OUTPUT_LIMIT};
 
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -33,10 +33,11 @@ impl PortableTool for RunBash {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Execute a bash command in a sandbox: read-only filesystem except /tmp \
-         (the session's persistent directory, also $PWD); $HOME is the user's home; \
-         env cleared; no network; no stdin."
-            .to_string()
+        format!(
+            "Execute a bash command in a sandbox: read-only filesystem except \
+             {SANDBOX_WORKSPACE} (the session's persistent workspace, also $PWD); \
+             $HOME is the user's home; env cleared; no network; no stdin."
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -49,7 +50,11 @@ impl PortableTool for RunBash {
             .map_err(ToolExecutionError::from_error)?;
         let child = tokio::process::Command::new("bwrap")
             .args(["--ro-bind", "/", "/"])
-            .args(["--bind", &self.workspace.to_string_lossy(), "/tmp"])
+            .args([
+                "--bind",
+                &self.workspace.to_string_lossy(),
+                SANDBOX_WORKSPACE,
+            ])
             .args(["--dev", "/dev"])
             .args(["--proc", "/proc"])
             .args([
@@ -70,8 +75,8 @@ impl PortableTool for RunBash {
                     .map_err(ToolExecutionError::from_error)?
                     .to_string_lossy(),
             ])
-            .args(["--setenv", "TMPDIR", "/tmp"])
-            .args(["--chdir", "/tmp"])
+            .args(["--setenv", "TMPDIR", SANDBOX_WORKSPACE])
+            .args(["--chdir", SANDBOX_WORKSPACE])
             .arg("--")
             .arg("bash")
             .arg("-c")

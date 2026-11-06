@@ -131,18 +131,17 @@ the parent's dir, one level deeper).
 
 ## Tools
 
-- `read_file` — reads a regular file at any path the daemon can (`~/` expands); a
-  directory, device or pipe is refused as `invalid_args` and a missing path as
-  `not_found`, since a `read` on a device or pipe would never finish. Media is
-  sniffed from the file's bytes, never its name, by the `media_output`
-  `web_fetch` shares:
-  a sniffed image the endpoint renders (JPEG, PNG, GIF, WebP) comes back as an
-  image part the model sees (whole, never resized or cut), any other sniffed
-  media and undecodable binary answer as an `Ok` note naming the type, text
-  comes back in `TOOL_OUTPUT_LIMIT` character pages through the shared
-  `paginate` (empty content included), and a regular file larger than
-  `MAX_CONTENT_BYTES` is refused by its metadata alone — never read — as an
-  `Ok` note naming its byte size.
+- `read_file` — reads a regular file at any path the daemon can (`~` is the
+  user's home, `/tmp` and relative paths the session's `workspace/` — the
+  `SANDBOX_WORKSPACE` view `run_bash`'s sandbox binds); a directory, device
+  or pipe is refused as `invalid_args`, a missing path as `not_found`. Media
+  is sniffed from the file's bytes, never its name, by the `media_output`
+  `web_fetch` shares: a sniffed image the endpoint renders (JPEG, PNG, GIF,
+  WebP) comes back as an image part the model sees (whole, never resized or
+  cut), any other sniffed media and undecodable binary as an `Ok` note
+  naming its type, text as `TOOL_OUTPUT_LIMIT` character pages through the
+  shared `paginate`, and a file over `MAX_CONTENT_BYTES` refused by its
+  metadata alone — never read — as an `Ok` note naming its byte size.
 - `run_bash` — bash via `bwrap` — whole filesystem read-only, the session's
   `workspace/` (the sandbox's `/tmp` and cwd, shared with its subagents) the
   only writable place, no network, env cleared. A timeout kills the whole
