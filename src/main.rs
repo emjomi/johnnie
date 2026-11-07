@@ -30,7 +30,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339()),
+                .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
+                .with_ansi(false),
         )
         .with(tracing_subscriber::EnvFilter::from_default_env())
         .init();
