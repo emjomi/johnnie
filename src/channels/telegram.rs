@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use johnnie::Outgoing;
 
@@ -17,6 +17,7 @@ const SUMMARY_ARGS_LIMIT: usize = RICH_LIMIT / 2;
 const BLOCK_SEP: &str = "\n\n";
 const DRAFT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
+const RETRY_CAP: Duration = Duration::from_secs(60);
 const NEW_SESSION_ACK: &str = "New session started.";
 const NEW_COMMAND: &str = "new";
 
@@ -565,6 +566,13 @@ fn is_retryable(err: &anyhow::Error) -> bool {
     })
 }
 
+// a stall's waits double from `RETRY_DELAY` until one hits `RETRY_CAP`
+fn backoff(retries: u32) -> Duration {
+    RETRY_DELAY
+        .saturating_mul(2u32.saturating_pow(retries))
+        .min(RETRY_CAP)
+}
+
 // Telegram marks a command with a `bot_command` entity at offset 0; the first
 // token may carry an `@botname` suffix
 fn is_command(text: &str, entities: Option<&[Entity]>, name: &str) -> bool {
@@ -587,16 +595,29 @@ impl Channel for Telegram {
             self.drain_updates().await;
         }
 
+        let mut retries = 0;
         loop {
             let updates = match self.get_updates(30).await {
-                Ok(updates) => updates,
+                Ok(updates) => {
+                    if retries > 0 {
+                        info!("get_updates recovered on retry {retries}");
+                    }
+                    retries = 0;
+                    updates
+                }
                 Err(err) => {
                     if !is_retryable(&err) {
                         return Err(err);
                     }
 
-                    warn!("get_updates failed ({err:#})");
-                    tokio::time::sleep(RETRY_DELAY).await;
+                    // a stall opens with its reason once
+                    if retries == 0 {
+                        warn!("get_updates failed ({err:#}), retrying with backoff");
+                    } else {
+                        debug!("get_updates retry {retries} failed ({err:#})");
+                    }
+                    tokio::time::sleep(backoff(retries)).await;
+                    retries += 1;
                     continue;
                 }
             };
@@ -735,6 +756,55 @@ mod tests {
         assert!(is_retryable(&rejected(429).await));
         assert!(is_retryable(&rejected(409).await));
         assert!(is_retryable(&rejected(500).await));
+    }
+
+    #[test]
+    fn retries_back_off_from_the_delay_to_the_cap() {
+        for (retries, secs) in [
+            (0, 3),
+            (1, 6),
+            (2, 12),
+            (3, 24),
+            (4, 48),
+            (5, 60),
+            (6, 60),
+            (u32::MAX, 60),
+        ] {
+            assert_eq!(backoff(retries), Duration::from_secs(secs), "{retries}");
+        }
+    }
+
+    // a live `recv` rides two 500s, each at its own backoff step, and returns
+    // the update the third poll finally carries
+    #[tokio::test(start_paused = true)]
+    async fn recv_backs_off_through_failures_until_an_update_arrives() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let responder = tokio::spawn(async move {
+            let updates = r#"{"ok":true,"result":[{"update_id":1,"message":{"from":{"id":1},"chat":{"type":"private"},"text":"hi"}}]}"#;
+            let failure = "HTTP/1.1 500 x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let ok = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{updates}");
+            for reply in [failure, failure, ok.as_str()] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let _ = socket.read(&mut buf).await;
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        // an offset already advanced skips the startup drain, so `recv` starts
+        // polling at its first retried attempt
+        let mut channel = live_channel(&url);
+        channel.offset = 1;
+
+        let start = Instant::now();
+        assert_eq!(channel.recv().await.unwrap().as_deref(), Some("hi"));
+        assert_eq!(
+            start.elapsed(),
+            backoff(0) + backoff(1),
+            "each failure waits its own backoff step, the update outlives them"
+        );
+        responder.await.unwrap();
     }
 
     #[test]

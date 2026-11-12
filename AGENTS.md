@@ -76,7 +76,10 @@ the parent's dir, one level deeper).
   under the activity that led to it) and never while one of the message's
   tool calls awaits its result. A retryable send failure defers that message
   and everything behind it; a failure the API will repeat drops only its own
-  message.
+  message. A retryable `getUpdates` failure is retried after a wait that
+  doubles from `RETRY_DELAY` to `RETRY_CAP` and is said once per stall: the
+  first failure warns, the attempts behind it speak only at `debug`, and one
+  recovery line closes the stall.
 - `src/session/compactor.rs` — the `Compactor` agent hook, the compaction
   policy alone: once the last model call reaches 0.9 of the context, the same
   model summarizes what it has already seen, and that summary is patched into
