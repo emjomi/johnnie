@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     channels::oneshot::Oneshot,
     session::Session,
-    tools::{SessionFacts, ToolName},
+    tools::{EgressPolicy, SessionFacts, ToolName},
 };
 
 // a session this many generations down has lost enough of the original task
@@ -36,6 +36,7 @@ pub struct SpawnAgent {
     dir: PathBuf,
     depth: usize,
     toolset: Vec<ToolName>,
+    allowed_hosts: EgressPolicy,
 }
 
 impl SpawnAgent {
@@ -47,6 +48,7 @@ impl SpawnAgent {
             dir: facts.dir.to_path_buf(),
             depth: facts.depth,
             toolset: facts.toolset.to_vec(),
+            allowed_hosts: facts.allowed_hosts.clone(),
         }
     }
 }
@@ -118,6 +120,7 @@ impl PortableTool for SpawnAgent {
             self.model.clone(),
             self.context_size,
             args.tools,
+            self.allowed_hosts.clone(),
         )
         .spawned_by(self.parent_id, self.depth, self.dir.clone());
 
@@ -165,6 +168,7 @@ mod tests {
         depth: usize,
     ) -> SpawnAgent {
         let model = MockCompletionModel::from_stream_turns(turns).erase();
+        let allowed_hosts = EgressPolicy::default();
         SpawnAgent::new(&SessionFacts {
             id: Uuid::nil(),
             dir: dir.path(),
@@ -172,6 +176,7 @@ mod tests {
             context_size: 10_000,
             depth,
             toolset: &toolset,
+            allowed_hosts: &allowed_hosts,
         })
     }
 
@@ -202,6 +207,39 @@ mod tests {
             "the subagent's settled turn is archived, as its parent's child: \
              {transcript}"
         );
+    }
+
+    #[tokio::test]
+    async fn subagent_run_bash_inherits_allowed_hosts() {
+        let dir = TestDir::new("inherited-hosts");
+        let model = MockCompletionModel::from_stream_turns(vec![vec![
+            MockStreamEvent::final_response_with_default_usage(),
+        ]]);
+        let host = "packages.example:8443";
+        let agent = SpawnAgent::new(&SessionFacts {
+            id: Uuid::nil(),
+            dir: dir.path(),
+            model: &model.clone().erase(),
+            context_size: 10_000,
+            depth: 0,
+            toolset: &[ToolName::RunBash],
+            allowed_hosts: &std::iter::once(host.parse().unwrap()).collect(),
+        });
+        agent
+            .call(SpawnAgentArgs {
+                prompt: "describe your tools".into(),
+                tools: vec![ToolName::RunBash],
+            })
+            .await
+            .unwrap();
+
+        let requests = model.requests();
+        let bash = requests[0]
+            .tools
+            .iter()
+            .find(|tool| tool.name == "run_bash")
+            .expect("the child receives run_bash");
+        assert!(bash.description.contains(host), "{}", bash.description);
     }
 
     #[tokio::test]

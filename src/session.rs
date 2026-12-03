@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     channels::Channel,
-    tools::{SessionFacts, ToolName},
+    tools::{EgressPolicy, SessionFacts, ToolName},
 };
 use compactor::Compactor;
 
@@ -60,6 +60,7 @@ pub struct SessionBuilder<C: Channel> {
     model: DynModel<Completion>,
     context_size: u64,
     tools: Vec<ToolName>,
+    allowed_hosts: EgressPolicy,
 }
 
 impl<C: Channel> SessionBuilder<C> {
@@ -84,6 +85,7 @@ impl<C: Channel> SessionBuilder<C> {
             model,
             context_size,
             tools,
+            allowed_hosts,
         } = self;
         // hand-assembled so the agent's own registry stays the single source of
         // its tool definitions, keeping the summary request a cheap prefill
@@ -94,6 +96,7 @@ impl<C: Channel> SessionBuilder<C> {
             context_size,
             depth,
             toolset: &tools,
+            allowed_hosts: &allowed_hosts,
         };
         let tool_handle = tools
             .iter()
@@ -136,6 +139,7 @@ impl<C: Channel> Session<C> {
         model: DynModel<Completion>,
         context_size: u64,
         tools: impl IntoIterator<Item = ToolName>,
+        allowed_hosts: EgressPolicy,
     ) -> SessionBuilder<C> {
         SessionBuilder {
             channel,
@@ -143,6 +147,7 @@ impl<C: Channel> Session<C> {
             model,
             context_size,
             tools: tools.into_iter().collect(),
+            allowed_hosts,
         }
     }
 
@@ -302,6 +307,7 @@ mod tests {
             model,
             10_000,
             [ToolName::SpawnAgent],
+            EgressPolicy::default(),
         )
         .spawned_by(Uuid::nil(), 0, dir.path().to_path_buf());
 
@@ -352,6 +358,7 @@ mod tests {
             model,
             10_000,
             [],
+            EgressPolicy::default(),
         )
         .spawned_by(Uuid::nil(), 0, dir.path().to_path_buf());
 

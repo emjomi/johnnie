@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
 
     let config = Config::load()?;
     let context_size = config.provider.model.context_size;
+    let allowed_hosts = config.allowed_hosts;
     info!(
         "starting with model {}, context size {context_size}",
         config.provider.model.name
@@ -67,6 +68,7 @@ async fn main() -> Result<()> {
     if config.channels.telegram.enabled {
         let model = model.clone();
         let preamble = config.preamble.clone();
+        let allowed_hosts = allowed_hosts.clone();
         tasks.spawn(telegram::serve(
             telegram::Telegram::new(
                 &config.channels.telegram.token,
@@ -75,11 +77,19 @@ async fn main() -> Result<()> {
             move |channel| {
                 let model = model.clone();
                 let preamble = preamble.clone();
+                let allowed_hosts = allowed_hosts.clone();
                 async move {
-                    Session::builder(channel, &preamble, model, context_size, ToolName::ALL)
-                        .root()?
-                        .serve()
-                        .await
+                    Session::builder(
+                        channel,
+                        &preamble,
+                        model,
+                        context_size,
+                        ToolName::ALL,
+                        allowed_hosts,
+                    )
+                    .root()?
+                    .serve()
+                    .await
                 }
             },
         ));
@@ -91,12 +101,20 @@ async fn main() -> Result<()> {
         tasks.spawn(socket::serve(move |channel| {
             let model = model.clone();
             let preamble = preamble.clone();
+            let allowed_hosts = allowed_hosts.clone();
             async move {
-                Session::builder(channel, &preamble, model, context_size, ToolName::ALL)
-                    .root()?
-                    .serve()
-                    .await
-                    .map(drop)
+                Session::builder(
+                    channel,
+                    &preamble,
+                    model,
+                    context_size,
+                    ToolName::ALL,
+                    allowed_hosts,
+                )
+                .root()?
+                .serve()
+                .await
+                .map(drop)
             }
         }));
     } else {

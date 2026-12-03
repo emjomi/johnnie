@@ -21,6 +21,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub(crate) use run_bash::EgressPolicy;
+
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 pub const TOOL_OUTPUT_LIMIT: usize = 16_000;
 
@@ -153,6 +155,7 @@ pub struct SessionFacts<'a> {
     pub context_size: u64,
     pub depth: usize,
     pub toolset: &'a [ToolName],
+    pub allowed_hosts: &'a EgressPolicy,
 }
 
 impl SessionFacts<'_> {
@@ -194,7 +197,10 @@ impl ToolName {
     pub fn register(self, server: ToolServer, facts: &SessionFacts) -> ToolServer {
         match self {
             Self::ReadFile => server.tool(read_file::ReadFile::new(facts.workspace())),
-            Self::RunBash => server.tool(run_bash::RunBash::new(facts.workspace())),
+            Self::RunBash => server.tool(run_bash::RunBash::new(
+                facts.workspace(),
+                facts.allowed_hosts.clone(),
+            )),
             Self::WebFetch => server.tool(web_fetch::WebFetch),
             Self::WebSearch => server.tool(web_search::WebSearch),
             Self::SpawnAgent => server.tool(spawn_agent::SpawnAgent::new(facts)),
@@ -210,6 +216,7 @@ mod tests {
         tool::{PortableTool, ToolContext, ToolErrorKind, server::ToolServer},
     };
 
+    use super::EgressPolicy;
     use super::{
         TOOL_OUTPUT_LIMIT, ToolName, Uuid, carried_image_types, media_output, paginate, read_file,
         run_bash, spawn_agent, web_fetch, web_search, web_status_error,
@@ -297,6 +304,7 @@ mod tests {
     async fn args_failing_the_schema_are_refused_as_invalid() {
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
+        let allowed_hosts = EgressPolicy::default();
         let facts = super::SessionFacts {
             id: Uuid::nil(),
             dir: std::path::Path::new("/tmp"),
@@ -304,6 +312,7 @@ mod tests {
             context_size: 10_000,
             depth: 0,
             toolset: &ToolName::ALL,
+            allowed_hosts: &allowed_hosts,
         };
         let handle = ToolName::SpawnAgent
             .register(ToolServer::new(), &facts)

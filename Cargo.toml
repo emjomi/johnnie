@@ -9,13 +9,16 @@ anyhow = "1.0.104"
 base64 = "0.22"
 dotenv = "0.15.0"
 futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "0.2", features = ["serde"] }
 reqwest = { version = "0.13", features = ["form", "json", "query"] }
 reqwest-middleware = "0.5"
 reqwest-retry = "0.9"
 rig = { version = "0.44.0", features = ["reqwest-middleware"] }
 schemars = "1.2.2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = { version = "0.9", default-features = false, features = ["serde", "parse", "std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "net", "sync", "time", "fs", "process"] }

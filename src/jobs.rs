@@ -70,6 +70,7 @@ async fn run(
         model.clone(),
         context_size,
         job.tools.clone(),
+        job.allowed_hosts.clone(),
     )
     .named(&job.name)?
     .serve()
@@ -86,6 +87,7 @@ mod tests {
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
     use super::*;
+    use crate::tools::EgressPolicy;
 
     fn job(cron: &str) -> Job {
         Job {
@@ -93,6 +95,7 @@ mod tests {
             cron: Cron::from_str(cron).unwrap(),
             prompt: String::new(),
             tools: Vec::new(),
+            allowed_hosts: EgressPolicy::default(),
         }
     }
 

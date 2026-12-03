@@ -1,7 +1,8 @@
-use std::{fs, future::Future, io, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs::Permissions, future::Future, io, os::unix::fs::PermissionsExt, time::Duration};
 
 use anyhow::{Context, Result};
 use tokio::{
+    fs,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
@@ -39,19 +40,22 @@ where
 
 async fn bind() -> Result<UnixListener> {
     let dir = runtime_path()?;
-    fs::create_dir_all(&dir).with_context(|| format!("create runtime dir {}", dir.display()))?;
+    fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("create runtime dir {}", dir.display()))?;
     let path = socket_path()?;
     // the socket path is per-user, so a live listener can only be another instance
     if UnixStream::connect(&path).await.is_ok() {
         anyhow::bail!("another johnnie is already listening on {}", path.display());
     }
-    if let Err(err) = fs::remove_file(&path)
+    if let Err(err) = fs::remove_file(&path).await
         && err.kind() != io::ErrorKind::NotFound
     {
         return Err(err).with_context(|| format!("remove old socket {}", path.display()));
     }
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+    fs::set_permissions(&path, Permissions::from_mode(0o600))
+        .await
         .with_context(|| format!("chmod {}", path.display()))?;
     info!("listening on {}", path.display());
     Ok(listener)

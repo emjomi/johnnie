@@ -9,10 +9,13 @@ subagent — appends every message it commits as a JSON line to its session log.
 
 ## Commands
 
-- `cargo run` — the daemon (needs `config.toml`; `bwrap` installed for `run_bash`)
+- `cargo run` — the daemon (needs `config.toml`; `run_bash` needs `bwrap`, plus
+  `socat` only when `allowed_hosts` is non-empty)
 - `cargo run --bin johnnie-cli` — interactive client for a running daemon (`-p/--prompt <text>` pre-sends the first message)
 - `cargo clippy` — must pass with no warnings
-- `cargo test` — in-module unit tests (rig's `MockCompletionModel`, behind its `test-utils` feature); no CI
+- `cargo test` — in-module tests (rig's `MockCompletionModel`, behind its
+  `test-utils` feature); no CI. The full suite needs Linux with namespaces
+  available to `bwrap`, plus Bash, `socat`, and `curl` for the `run_bash` tests.
 
 ## Configuration
 
@@ -23,10 +26,24 @@ An XDG basedir env var counts as set only when absolute.
 | Section | Fields | Purpose |
 |---|---|---|
 | `preamble` | | the agent's system prompt |
+| `allowed_hosts` | | `run_bash` proxy rules for Telegram and socket sessions |
 | `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally a local `llama.cpp`); its context size times 0.9 is where compaction kicks in |
 | `channels.telegram` | `enabled`, `token`, `user_id` | bot token; the only user allowed to talk to the bot |
 | `channels.socket` | `enabled` | the socket `johnnie-cli` talks to |
-| `[[jobs]]` | `name`, `cron`, `tools`, `prompt` | scheduled task — slug name (also its session dir name), croner expression (5 Unix fields, or 6 with seconds first, local time), toolset, non-empty prompt of each run |
+| `[[jobs]]` | `name`, `cron`, `tools`, `prompt`, `allowed_hosts` | scheduled task — slug name (also its session dir name), croner expression (5 Unix fields, or 6 with seconds first, local time), toolset, non-empty prompt of each run |
+
+`allowed_hosts` is required at the top level and in every `[[jobs]]` entry.
+Each job's list is independent of the top-level list; subagents inherit their
+parent's list. Use `allowed_hosts = []` to keep `run_bash` offline. For example,
+`["pypi.org", "*.pythonhosted.org"]` permits those hosts on ports 80 and 443;
+an explicit port such as `"example.org:8443"` permits only that port.
+The proxy checks the requested host and port before DNS. A direct IP requires
+an explicit IP rule covering the requested port. For an allowed name,
+it connects only to a public DNS answer or an IP explicitly allowed on that port.
+A trailing dot is ignored when matching host rules but kept for DNS resolution.
+The DNS filter excludes special-purpose ranges without global reachability and
+requires native IPv6 answers to be in `2000::/3`. IPv4-mapped answers use the
+IPv4 filter.
 
 `enabled` is required of every channel; a disabled one is never started, and
 with both off the daemon just runs its jobs. `.env` (gitignored, loaded via
@@ -112,8 +129,9 @@ the parent's dir, one level deeper).
   overlaps or is skipped. A never-firing expression is fatal at startup; a
   failing run is only logged.
 - `src/tools.rs` — the `ToolName` registry — `register(server, facts)` bakes a
-  session's `SessionFacts` (id, dir, model, context size, depth, toolset) into
-  the tools that need one, and the shared `WEB_CLIENT`'s timeouts keep a hung
+  session's `SessionFacts` (id, dir, model, context size, depth, toolset,
+  allowed_hosts) into the tools that need one, and the shared `WEB_CLIENT`'s
+  timeouts keep a hung
   web request from ever holding a session task or the jobs scheduler; it also
   hosts the media sniffing `read_file` and `web_fetch` share — `media_output`
   on `infer`'s magic-byte matchers (what it types as text stays text, an image
@@ -127,7 +145,8 @@ the parent's dir, one level deeper).
   sniffer carries.
 - `src/tools/*.rs` — one `rig::tool::PortableTool` unit struct (or a struct
   holding its session facts) per file; `Args` field doc comments are the JSON
-  schema descriptions the model sees.
+  schema descriptions the model sees. `run_bash` keeps its egress policy,
+  Hyper proxy and embedded `relay.sh` under `src/tools/run_bash/`.
 - `src/bin/johnnie-cli.rs` — the client — a task copies stdin lines to the
   socket while `main` renders server events (ANSI, respects `NO_COLOR`). Exits
   0 on stdin EOF, 1 with "connection closed" when the daemon dies.
@@ -147,9 +166,24 @@ the parent's dir, one level deeper).
   metadata alone — never read — as an `Ok` note naming its byte size.
 - `run_bash` — bash via `bwrap` — whole filesystem read-only, the session's
   `workspace/` (the sandbox's `/tmp` and cwd, shared with its subagents) the
-  only writable place, no network, env cleared. A timeout kills the whole
-  process tree and fails the call as `timeout`; a command's own failed exit
-  stays an `Ok` result — the tool ran, the command did not.
+  only writable place, env cleared, no direct network access. `/run` is a
+  read-only tmpfs (an existing host runtime dir outside `/run` is masked
+  read-only too), with `/run/media` rebound read-only when present and not
+  overlapped by the runtime dir; a missing runtime dir allows only offline
+  runs, and a non-directory or workspace-overlapping runtime dir stops the
+  run before it starts. With non-empty `allowed_hosts`, each run binds
+  `johnnie/<run-uuid>.sock` under the canonical runtime dir (at most 57 bytes
+  for the runtime path on Linux, unlinked on drop); `relay.sh` starts `socat`,
+  probes readiness, and exports proxy env vars before exec'ing the command.
+  The Hyper HTTP/1.1 proxy checks each request's target (including on reused
+  connections), races allowed DNS answers under a shared connect timeout,
+  opens a fresh upstream connection per plain HTTP request, and pumps HTTPS
+  over opaque `CONNECT` tunnels. An invalid `Connection` header yields 400
+  for a client request or 502 for an upstream response. After a client closes
+  its write side, the relay can still deliver the reply until the command timeout. Proxy setup
+  failures error without running the command; a timeout kills the whole
+  process tree and fails as `timeout`; a command's own failed exit stays an
+  `Ok` result — the tool ran, the command did not.
 - `spawn_agent` — a full subagent session one generation down, over `Oneshot`,
   sharing the parent's dir; its final report is the tool result. Refused for
   an empty prompt, at depth ≥ `MAX_SUBAGENT_DEPTH`, or for a tool outside the
