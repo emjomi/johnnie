@@ -205,9 +205,12 @@ the parent's dir, one level deeper).
   html to markdown), and the copy is cached process-wide; a read re-arms the
   TTL, so paging with `start_index` never re-fetches; images, over-cap bodies
   and failures are never cached.
-- `web_search` — the DuckDuckGo HTML endpoint; numbered results; a bot block
-  (202) answers as `rate_limited`, a timeout as `timeout`, a connect failure
-  as `network`.
+- `web_search` — the DuckDuckGo HTML endpoint; a numbered list of the real
+  findings only: a `.links_main` is a result only with a non-empty title and
+  an openable `http(s)` link, so ad slots and related-search blocks sharing
+  the container never become a line and a page with nothing left answers
+  `No results were found.`; a bot block (202) answers as `rate_limited`, a
+  timeout as `timeout`, a connect failure as `network`.
 
 ## Conventions
 
