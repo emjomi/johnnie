@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -7,9 +8,10 @@ use std::{
 use jiff::Zoned;
 use rig::{
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RunSettled,
-        SettledOutcome,
+        AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelTurnAction,
+        ModelTurnFinished, RunSettled, SettledOutcome,
     },
+    completion::Usage,
     message::Message,
 };
 use serde::Serialize;
@@ -43,12 +45,17 @@ enum Entry<'a> {
     Message {
         #[serde(flatten)]
         source: &'a Source,
+        call: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
         message: &'a Message,
     },
     Compaction {
         #[serde(flatten)]
         source: &'a Source,
         summary: &'a str,
+        tokens_before: u64,
+        usage: Usage,
     },
     TurnFailed {
         #[serde(flatten)]
@@ -63,6 +70,12 @@ enum Entry<'a> {
 pub struct Summary {
     pub text: String,
     pub covered: usize,
+}
+
+struct Compaction {
+    summary: Summary,
+    tokens_before: u64,
+    usage: Usage,
 }
 
 impl Summary {
@@ -97,8 +110,11 @@ fn live_tail(live: &mut Vec<Message>) {
 struct Run {
     base: usize,
     written: usize,
+    // the active model-call index (used for prompts and uncounted messages)
+    call: usize,
+    tally: VecDeque<(usize, Usage)>,
     // a fresh summary, waiting to be logged by its own call
-    pending: Option<Summary>,
+    pending: Option<Compaction>,
     // the run's last summary, cut into the live history as the run settles
     latest: Option<Summary>,
 }
@@ -108,6 +124,37 @@ struct Shared {
     live: Vec<Message>,
     notices: Vec<String>,
     run: Run,
+}
+
+impl Run {
+    // stamp each line with the model call that made it: an assistant line pops
+    // its own call's counters off the tally, while other lines inherit the last
+    // assistant stamp (or the batch's own call if they lead the batch)
+    fn claim<'a>(
+        &mut self,
+        source: &'a Source,
+        messages: impl IntoIterator<Item = &'a Message>,
+    ) -> Vec<Entry<'a>> {
+        let mut stamp = self.call;
+        messages
+            .into_iter()
+            .map(|message| {
+                let usage = match message {
+                    Message::Assistant(..) => self.tally.pop_front().map(|(made, usage)| {
+                        stamp = made;
+                        usage
+                    }),
+                    _ => None,
+                };
+                Entry::Message {
+                    source,
+                    call: stamp,
+                    usage,
+                    message,
+                }
+            })
+            .collect()
+    }
 }
 
 // the session log and the live history in one agent hook: `on_completion_call`
@@ -140,11 +187,15 @@ impl Recorder {
         std::mem::take(&mut lock(&self.shared).notices)
     }
 
-    pub fn note_compaction(&self, summary: Summary) {
+    pub fn note_compaction(&self, summary: Summary, tokens_before: u64, usage: Usage) {
         let mut shared = lock(&self.shared);
         shared.notices.push(summary.text.clone());
-        shared.run.pending = Some(summary.clone());
-        shared.run.latest = Some(summary);
+        shared.run.latest = Some(summary.clone());
+        shared.run.pending = Some(Compaction {
+            summary,
+            tokens_before,
+            usage,
+        });
     }
 
     pub async fn fail(&self, error: &str) {
@@ -169,42 +220,39 @@ impl AgentHook for Recorder {
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        let (batch, cut) = {
-            let mut shared = lock(&self.shared);
+        let source = Source::now(self.id, self.parent_id);
+        let (mut entries, cut) = {
+            let shared = &mut *lock(&self.shared);
             let run = &mut shared.run;
             if event.turn == 1 {
                 run.base = event.history.len();
                 run.written = 0;
+                run.tally.clear();
             }
+            run.call = event.turn;
             // what this call is about to see, minus what its calls already archived
-            let batch = event.history[run.base..]
+            let batch: Vec<&Message> = event.history[run.base..]
                 .iter()
                 .chain([event.prompt])
                 .skip(run.written)
-                .collect::<Vec<_>>();
-            let cut = run.pending.take().map(|summary| {
-                let split = cut_in(&summary, run.base, run.written, batch.len());
-                (summary, split)
+                .collect();
+            let cut = run.pending.take().map(|compaction| {
+                let split = cut_in(&compaction.summary, run.base, run.written, batch.len());
+                (compaction, split)
             });
             run.written += batch.len();
             shared.live.extend(batch.iter().copied().cloned());
-            (batch, cut)
+            let entries = run.claim(&source, batch);
+            (entries, cut)
         };
-        let source = Source::now(self.id, self.parent_id);
-        let mut entries: Vec<Entry> = batch
-            .iter()
-            .copied()
-            .map(|message| Entry::Message {
-                source: &source,
-                message,
-            })
-            .collect();
-        if let Some((summary, split)) = &cut {
+        if let Some((compaction, split)) = &cut {
             entries.insert(
                 *split,
                 Entry::Compaction {
                     source: &source,
-                    summary: &summary.text,
+                    summary: &compaction.summary.text,
+                    tokens_before: compaction.tokens_before,
+                    usage: compaction.usage,
                 },
             );
         }
@@ -212,35 +260,38 @@ impl AgentHook for Recorder {
         CompletionCallAction::continue_run()
     }
 
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        lock(&self.shared)
+            .run
+            .tally
+            .push_back((event.turn, event.usage));
+        ModelTurnAction::continue_run()
+    }
+
     // the remainder is what no later call ever saw, hence was never archived
     async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
-        let remainder = {
-            let mut shared = lock(&self.shared);
-            let written = shared.run.written;
-            let remainder = event
-                .messages
-                .map(|committed| committed[written.min(committed.len())..].to_vec())
-                .unwrap_or_default();
+        let source = Source::now(self.id, self.parent_id);
+        let entries = {
+            let shared = &mut *lock(&self.shared);
+            let run = &mut shared.run;
+            let committed = event.messages.unwrap_or_default();
+            let remainder = &committed[run.written.min(committed.len())..];
             shared.live.extend(remainder.iter().cloned());
+            let entries = run.claim(&source, remainder);
+            run.tally.clear();
             if matches!(event.outcome, SettledOutcome::Error(_)) {
                 live_tail(&mut shared.live);
             }
-            if let Some(summary) = shared.run.latest.take() {
+            if let Some(summary) = run.latest.take() {
                 shared.live = summary.history(&shared.live);
             }
-            remainder
+            entries
         };
-        if !remainder.is_empty() {
-            let source = Source::now(self.id, self.parent_id);
-            let entries: Vec<Entry> = remainder
-                .iter()
-                .map(|message| Entry::Message {
-                    source: &source,
-                    message,
-                })
-                .collect();
-            self.write(&entries).await;
-        }
+        self.write(&entries).await;
     }
 }
 
@@ -288,6 +339,7 @@ async fn record(log: &Path, entries: &[Entry<'_>]) -> io::Result<()> {
 mod tests {
     use futures::StreamExt;
     use rig::{
+        agent::MultiTurnStreamItem,
         message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName},
         test_utils::MockStreamEvent,
     };
@@ -313,7 +365,12 @@ mod tests {
     }
 
     fn message<'a>(source: &'a Source, message: &'a Message) -> Entry<'a> {
-        Entry::Message { source, message }
+        Entry::Message {
+            source,
+            call: 1,
+            usage: None,
+            message,
+        }
     }
 
     #[tokio::test]
@@ -350,6 +407,8 @@ mod tests {
             Entry::Compaction {
                 source: &source,
                 summary: "the summary",
+                tokens_before: 9_500,
+                usage: Usage::default(),
             },
             Entry::TurnFailed {
                 source: &source,
@@ -451,6 +510,118 @@ mod tests {
         assert!(call.contains("c1"), "{call}");
         assert!(result.contains("\"role\":\"user\""), "{result}");
         assert!(answer.contains("the answer"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn the_assistant_line_carries_the_usage_the_endpoint_counted() {
+        let harness = TestAgent::new(
+            "usage-lines",
+            u64::MAX,
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("c1", "add", json!({"x": 1, "y": 2})),
+                    MockStreamEvent::final_response_with_total_tokens(31_000),
+                ],
+                vec![
+                    MockStreamEvent::text("the answer"),
+                    MockStreamEvent::final_response_with_total_tokens(32_000),
+                ],
+            ],
+            [],
+        );
+        harness.drive("start now", vec![]).await;
+        let entries: Vec<serde_json::Value> = read(&harness.dir.transcript())
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("an archived line parses"))
+            .collect();
+        let [prompt, call, result, answer] = entries.as_slice() else {
+            panic!("the turn must archive prompt, call, result and answer: {entries:?}")
+        };
+        assert_eq!(prompt["call"], 1);
+        assert!(prompt.get("usage").is_none(), "{prompt}");
+        assert_eq!(call["call"], 1);
+        assert_eq!(call["usage"]["total_tokens"], 31_000);
+        assert_eq!(result["call"], 1);
+        assert!(result.get("usage").is_none(), "{result}");
+        assert_eq!(answer["call"], 2);
+        assert_eq!(answer["usage"]["total_tokens"], 32_000);
+    }
+
+    #[tokio::test]
+    async fn every_turn_of_a_session_starts_its_own_tally() {
+        let harness = TestAgent::new(
+            "tally-per-turn",
+            u64::MAX,
+            vec![
+                vec![
+                    MockStreamEvent::text("the answer"),
+                    MockStreamEvent::final_response_with_total_tokens(12_000),
+                ],
+                vec![
+                    MockStreamEvent::text("the answer again"),
+                    MockStreamEvent::final_response_with_total_tokens(13_000),
+                ],
+            ],
+            [],
+        );
+        harness.drive("first", vec![]).await;
+        harness.drive("second", harness.recorder.live()).await;
+        let lines = read(&harness.dir.transcript());
+        let tallies: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("total_tokens"))
+            .collect();
+        assert_eq!(tallies.len(), 2, "one counted line per turn: {lines:?}");
+        assert!(
+            tallies[0].contains("\"total_tokens\":12000"),
+            "{}",
+            tallies[0]
+        );
+        assert!(
+            tallies[1].contains("\"total_tokens\":13000"),
+            "{}",
+            tallies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_run_leaves_no_tally_for_the_next_turn() {
+        let harness = TestAgent::new(
+            "dropped-tally",
+            u64::MAX,
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("c1", "add", json!({"x": 1, "y": 2})),
+                    MockStreamEvent::final_response_with_total_tokens(11_000),
+                ],
+                vec![
+                    MockStreamEvent::text("the answer"),
+                    MockStreamEvent::final_response_with_total_tokens(13_000),
+                ],
+            ],
+            [],
+        );
+        let mut stream = harness.agent.prompt("go").stream();
+        let mut saw_call = false;
+        while let Some(item) = stream.next().await {
+            if saw_call {
+                break;
+            }
+            saw_call = matches!(item, Ok(MultiTurnStreamItem::CompletionCall(..)));
+        }
+        drop(stream);
+        harness.drive("second", harness.recorder.live()).await;
+        let lines = read(&harness.dir.transcript());
+        assert!(
+            lines.iter().all(|line| !line.contains("11000")),
+            "the dropped run's counters stay unclaimed: {lines:?}"
+        );
+        assert!(
+            lines
+                .last()
+                .is_some_and(|line| line.contains("\"total_tokens\":13000")),
+            "the settled turn carries its own counters: {lines:?}"
+        );
     }
 
     #[tokio::test]

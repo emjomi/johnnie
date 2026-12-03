@@ -86,13 +86,14 @@ impl Compactor {
         &self,
         context: &[Message],
         event: &CompletionCallEvent<'_>,
+        tokens_before: u64,
     ) -> Option<Summary> {
         let Some(covered) = cut_point(event.history, event.prompt) else {
             warn!("compaction skipped, the transcript has no safe prefix to replace");
             return None;
         };
 
-        let summary = match self
+        let response = match self
             .model
             .call(
                 CompletionRequest::new(Message::user(SUMMARY_INSTRUCTION))
@@ -102,12 +103,13 @@ impl Compactor {
             )
             .await
         {
-            Ok(response) => response.text(),
+            Ok(response) => response,
             Err(err) => {
                 warn!("compaction skipped, the summary failed ({err:#})");
                 return None;
             }
         };
+        let summary = response.text();
 
         if summary.trim().is_empty() {
             warn!("compaction skipped, the model returned an empty summary");
@@ -118,7 +120,8 @@ impl Compactor {
             text: summary,
             covered,
         };
-        self.recorder.note_compaction(summary.clone());
+        self.recorder
+            .note_compaction(summary.clone(), tokens_before, response.usage);
         lock(&self.state).in_force = Some(summary.clone());
         info!("compacted {covered} leading messages");
         Some(summary)
@@ -159,7 +162,7 @@ impl AgentHook for Compactor {
                 Some(summary) => summary.history(event.history),
                 None => event.history.to_vec(),
             };
-            in_force = self.summarize(&context, &event).await.or(in_force);
+            in_force = self.summarize(&context, &event, tokens).await.or(in_force);
         }
 
         match in_force {
@@ -188,7 +191,7 @@ impl AgentHook for Compactor {
 mod tests {
     use futures::StreamExt;
     use rig::{
-        completion::CompletionRequest,
+        completion::{CompletionRequest, Usage},
         message::{AssistantContent, CallId, ToolName},
         prelude::*,
         test_utils::{MockStreamEvent, MockTurn},
@@ -434,6 +437,59 @@ mod tests {
         assert!(
             live.contains("was compacted") && live.contains("c1"),
             "the live history must match the log's tail: {live}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_compaction_line_names_its_trigger_and_its_cost() {
+        let harness = TestAgent::new(
+            "cut-cost",
+            10_000,
+            scripted_turns(&[("c1", 9_500), ("", 1_200)]),
+            [MockTurn::text("the summary").with_usage(
+                Usage::new()
+                    .input_tokens(9_000)
+                    .output_tokens(200)
+                    .total_tokens(9_200),
+            )],
+        );
+
+        harness.drive("add them", Vec::new()).await;
+
+        let line = std::fs::read_to_string(harness.dir.transcript())
+            .expect("the cut's transcript is archived")
+            .lines()
+            .find(|line| line.contains("\"type\":\"compaction\""))
+            .expect("the cut is archived as a compaction line")
+            .to_string();
+        let entry: serde_json::Value =
+            serde_json::from_str(&line).expect("the compaction line parses");
+        assert_eq!(entry["tokens_before"], 9_500);
+        assert_eq!(entry["usage"]["total_tokens"], 9_200);
+    }
+
+    #[tokio::test]
+    async fn a_compaction_on_the_first_call_of_a_turn_is_still_archived() {
+        let harness = TestAgent::new(
+            "turn-one-cut",
+            10_000,
+            scripted_turns(&[("", 9_500), ("", 1_200)]),
+            [MockTurn::text("the summary")],
+        );
+
+        harness.drive("first", Vec::new()).await;
+        harness.drive("second", harness.recorder.live()).await;
+
+        let lines =
+            std::fs::read_to_string(harness.dir.transcript()).expect("the transcript is archived");
+        assert!(
+            lines.contains("\"type\":\"compaction\""),
+            "compaction on turn 1 must be archived: {lines}"
+        );
+        let live = format!("{:?}", harness.recorder.live());
+        assert!(
+            live.contains("was compacted") && !live.contains("first"),
+            "live history must be cut by the turn-1 compaction: {live}"
         );
     }
 

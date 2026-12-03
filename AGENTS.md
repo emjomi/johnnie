@@ -106,7 +106,9 @@ the parent's dir, one level deeper).
   agent's own preamble and tool definitions and continues the just-processed
   transcript, so prompt caching prefills the ask alone; the cut never orphans a
   tool result from its call. Every summary is reported to the session's
-  `Recorder`, which logs it on the very cut the live request replaces.
+  `Recorder`, which logs it on the very cut the live request replaces — with the
+  context size that triggered it and the counters the summary request itself
+  cost, so what a compaction cost is read from the archive too.
 - `src/session/recorder.rs` — the session log and the live history in one
   agent hook: the run's one writer and the history's one owner. Each
   `on_completion_call` archives the messages the call newly sees and mirrors
@@ -118,7 +120,10 @@ the parent's dir, one level deeper).
   then the session's `turn_failed` line; a killed daemon leaves a partial turn
   with no marker at all. Those committed messages also go on living in the
   history — minus a last tool call left unanswered, which stays a display-only
-  line in the log, as a live history may never end on an unanswered call. The resume
+  line in the log, as a live history may never end on an unanswered call. Every
+  `message` line identifies the model call that made it, and assistant lines
+  carry their call's endpoint counters so costs sum directly from the archive.
+  A run dropped before settling leaves its last call's counters unclaimed. The resume
   invariant — a session's history rebuilds from its last `compaction` line's
   summary plus the `message` lines after it, which is the live request's own
   history. The file lives outside every sandbox, so no agent can rewrite its
