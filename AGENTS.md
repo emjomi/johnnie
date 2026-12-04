@@ -26,15 +26,18 @@ An XDG basedir env var counts as set only when absolute.
 | Section | Fields | Purpose |
 |---|---|---|
 | `preamble` | | the agent's system prompt |
+| `tools` | | the toolset of the root (Telegram and socket) sessions |
 | `allowed_hosts` | | `run_bash` proxy rules for Telegram and socket sessions |
 | `provider` | `base_url`, `api_key`, `model.name`, `model.context_size` | OpenAI-compatible endpoint (normally a local `llama.cpp`); its context size times 0.9 is where compaction kicks in |
 | `channels.telegram` | `enabled`, `token`, `user_id` | bot token; the only user allowed to talk to the bot |
 | `channels.socket` | `enabled` | the socket `johnnie-cli` talks to |
 | `[[jobs]]` | `name`, `cron`, `tools`, `prompt`, `allowed_hosts` | scheduled task — slug name (also its session dir name), croner expression (5 Unix fields, or 6 with seconds first, local time), toolset, non-empty prompt of each run |
 
-`allowed_hosts` is required at the top level and in every `[[jobs]]` entry.
-Each job's list is independent of the top-level list; subagents inherit their
-parent's list. Use `allowed_hosts = []` to keep `run_bash` offline. For example,
+`tools` and `allowed_hosts` are required at the top level and in every
+`[[jobs]]` entry; `jobs` may be omitted entirely, leaving the daemon with only
+its channels.
+Each job's lists are independent of the top-level ones; subagents inherit their
+parent's `allowed_hosts` and are capped to a subset of its `tools`. Use `allowed_hosts = []` to keep `run_bash` offline. For example,
 `["pypi.org", "*.pythonhosted.org"]` permits those hosts on ports 80 and 443;
 an explicit port such as `"example.org:8443"` permits only that port.
 The proxy checks the requested host and port before DNS. A direct IP requires
@@ -128,7 +131,7 @@ the parent's dir, one level deeper).
   summary plus the `message` lines after it, which is the live request's own
   history. The file lives outside every sandbox, so no agent can rewrite its
   own history.
-- `src/test_utils.rs` — the crate's shared `#[cfg(test)]` fixtures — a self-cleaning `TestDir` (a session dir in session tests, any fixture dir in tool tests) and a `TestAgent` mock-model agent wired with the production hook pair (`Probe` and other local fixtures stay in their owner's `mod tests`).
+- `src/test_utils.rs` — the crate's shared `#[cfg(test)]` fixtures — a self-cleaning `TestDir` (a session dir in session tests, any fixture dir in tool tests), an `all_tools()` full toolset, and a `TestAgent` mock-model agent wired with the production hook pair (`Probe` and other local fixtures stay in their owner's `mod tests`).
 - `src/jobs.rs` — one sequential croner loop — the earliest fire time goes
   first, fire times due during a run are replayed in order, so nothing
   overlaps or is skipped. A never-firing expression is fatal at startup; a

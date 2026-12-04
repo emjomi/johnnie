@@ -154,7 +154,7 @@ mod tests {
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
     use super::*;
-    use crate::test_utils::TestDir;
+    use crate::test_utils::{TestDir, all_tools};
 
     fn transcript_of(dir: &TestDir) -> String {
         std::fs::read_to_string(dir.transcript())
@@ -190,7 +190,7 @@ mod tests {
                 MockStreamEvent::text(" done"),
                 MockStreamEvent::final_response_with_default_usage(),
             ]],
-            ToolName::ALL.to_vec(),
+            all_tools(),
             0,
         );
         let args = SpawnAgentArgs {
@@ -244,12 +244,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_prompt_is_refused_without_a_subagent() {
-        let agent = subagent(
-            &TestDir::new("blank"),
-            Vec::new(),
-            ToolName::ALL.to_vec(),
-            0,
-        );
+        let agent = subagent(&TestDir::new("blank"), Vec::new(), all_tools(), 0);
         let args = SpawnAgentArgs {
             prompt: " \n ".into(),
             tools: Vec::new(),
@@ -267,7 +262,7 @@ mod tests {
         let agent = subagent(
             &TestDir::new("depth"),
             Vec::new(),
-            ToolName::ALL.to_vec(),
+            all_tools(),
             MAX_SUBAGENT_DEPTH,
         );
         let args = SpawnAgentArgs {
@@ -332,7 +327,7 @@ mod tests {
         let agent = subagent(
             &dir,
             vec![vec![MockStreamEvent::final_response_with_default_usage()]],
-            ToolName::ALL.to_vec(),
+            all_tools(),
             0,
         );
         let args = SpawnAgentArgs {

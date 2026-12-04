@@ -65,9 +65,11 @@ pub struct Job {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub preamble: String,
+    pub tools: Vec<ToolName>,
     pub allowed_hosts: EgressPolicy,
     pub provider: Provider,
     pub channels: Channels,
+    #[serde(default)]
     pub jobs: Vec<Job>,
 }
 
@@ -90,6 +92,7 @@ impl Config {
             self.provider.model.context_size > 0,
             "model.context_size must be positive"
         );
+        ensure_unique_tools(&self.tools, "top-level")?;
         let mut names = HashSet::new();
         for job in &self.jobs {
             // the name doubles as the session dir name, so it must carry no path syntax
@@ -108,9 +111,22 @@ impl Config {
                 "job '{}' must have a non-empty prompt",
                 job.name
             );
+            ensure_unique_tools(&job.tools, &format!("job '{}'", job.name))?;
         }
         Ok(())
     }
+}
+
+fn ensure_unique_tools(tools: &[ToolName], scope: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for &tool in tools {
+        ensure!(
+            seen.insert(tool),
+            "duplicate tool '{}' in {scope} tools",
+            tool.as_str()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -118,6 +134,7 @@ mod tests {
     use super::*;
 
     const VALID_CONFIG: &str = r#"preamble = ""
+tools = ["read_file", "run_bash", "web_fetch", "web_search", "spawn_agent"]
 allowed_hosts = ["pypi.org", "*.pythonhosted.org"]
 
 [provider]
@@ -204,6 +221,49 @@ allowed_hosts = ["crates.io", "127.0.0.1:9931"]
         let mut raw = fixture();
         raw.as_table_mut().unwrap().remove("allowed_hosts").unwrap();
         assert!(raw.try_into::<Config>().is_err());
+    }
+
+    #[test]
+    fn top_level_tools_is_required() {
+        let mut raw = fixture();
+        raw.as_table_mut().unwrap().remove("tools").unwrap();
+        assert!(raw.try_into::<Config>().is_err());
+    }
+
+    #[test]
+    fn a_config_may_omit_jobs() {
+        let mut raw = fixture();
+        raw.as_table_mut().unwrap().remove("jobs").unwrap();
+        let config: Config = raw.try_into().unwrap();
+        assert!(config.jobs.is_empty());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn empty_top_level_tools_are_valid() {
+        let mut raw = fixture();
+        raw["tools"] = toml::Value::Array(vec![]);
+        raw.try_into::<Config>().unwrap().validate().unwrap();
+    }
+
+    #[test]
+    fn the_root_tools_and_job_tools_parse_to_their_own_lists() {
+        let config: Config = toml::from_str(VALID_CONFIG).unwrap();
+        assert_eq!(config.tools.len(), 5);
+        assert!(config.jobs[0].tools.is_empty());
+    }
+
+    #[test]
+    fn duplicate_tools_are_a_config_error() {
+        let mut root = fixture();
+        root["tools"] = vec!["read_file", "read_file"].into();
+        let err = root.try_into::<Config>().unwrap().validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate tool"), "{err}");
+
+        let mut job = fixture();
+        job["jobs"][0]["tools"] = vec!["web_search", "web_search"].into();
+        let err = job.try_into::<Config>().unwrap().validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate tool"), "{err}");
     }
 
     #[test]

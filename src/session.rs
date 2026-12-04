@@ -2,6 +2,7 @@ pub mod compactor;
 pub mod recorder;
 
 use std::{
+    collections::HashSet,
     env, io,
     path::PathBuf,
     sync::{Mutex, MutexGuard},
@@ -141,12 +142,17 @@ impl<C: Channel> Session<C> {
         tools: impl IntoIterator<Item = ToolName>,
         allowed_hosts: EgressPolicy,
     ) -> SessionBuilder<C> {
+        let mut seen = HashSet::new();
+        let tools = tools
+            .into_iter()
+            .filter(|tool| seen.insert(*tool))
+            .collect();
         SessionBuilder {
             channel,
             preamble: preamble.to_string(),
             model,
             context_size,
-            tools: tools.into_iter().collect(),
+            tools,
             allowed_hosts,
         }
     }
@@ -341,6 +347,21 @@ mod tests {
         assert_eq!(result_id, id, "the result answers its own call");
         assert!(output.contains("sub done"), "{output}");
         assert_eq!(text, "done");
+    }
+
+    #[test]
+    fn duplicate_tools_are_deduplicated_in_order() {
+        let model =
+            MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
+        let builder = Session::builder(
+            Probe::default(),
+            "preamble",
+            model,
+            10_000,
+            [ToolName::WebSearch, ToolName::ReadFile, ToolName::WebSearch],
+            EgressPolicy::default(),
+        );
+        assert_eq!(builder.tools, vec![ToolName::WebSearch, ToolName::ReadFile]);
     }
 
     #[tokio::test]

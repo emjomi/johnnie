@@ -164,7 +164,7 @@ impl SessionFacts<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
 pub enum ToolName {
@@ -176,14 +176,6 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [ToolName; 5] = [
-        Self::ReadFile,
-        Self::RunBash,
-        Self::WebFetch,
-        Self::WebSearch,
-        Self::SpawnAgent,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadFile => read_file::ReadFile::NAME,
@@ -221,7 +213,7 @@ mod tests {
         TOOL_OUTPUT_LIMIT, ToolName, Uuid, carried_image_types, media_output, paginate, read_file,
         run_bash, spawn_agent, web_fetch, web_search, web_status_error,
     };
-    use crate::test_utils::{HEIF_STUB, MP4_STUB, PNG_1PX};
+    use crate::test_utils::{HEIF_STUB, MP4_STUB, PNG_1PX, all_tools};
 
     #[test]
     fn the_description_spells_the_carried_image_types_exactly() {
@@ -305,13 +297,14 @@ mod tests {
         let model =
             MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new()).erase();
         let allowed_hosts = EgressPolicy::default();
+        let all = all_tools();
         let facts = super::SessionFacts {
             id: Uuid::nil(),
             dir: std::path::Path::new("/tmp"),
             model: &model,
             context_size: 10_000,
             depth: 0,
-            toolset: &ToolName::ALL,
+            toolset: &all,
             allowed_hosts: &allowed_hosts,
         };
         let handle = ToolName::SpawnAgent

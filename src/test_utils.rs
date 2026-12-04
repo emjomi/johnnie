@@ -10,8 +10,19 @@ use rig::{
 use uuid::Uuid;
 
 use crate::session::{TRANSCRIPT, compactor::Compactor, recorder::Recorder};
+use crate::tools::ToolName;
 
 pub const PREAMBLE: &str = "the preamble";
+
+pub fn all_tools() -> Vec<ToolName> {
+    vec![
+        ToolName::ReadFile,
+        ToolName::RunBash,
+        ToolName::WebFetch,
+        ToolName::WebSearch,
+        ToolName::SpawnAgent,
+    ]
+}
 
 // a fixture dir removed on drop and re-made on creation, pid-suffixed so
 // concurrent test runs cannot clash

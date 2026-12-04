@@ -18,7 +18,6 @@ use crate::{
     channels::{socket, telegram},
     config::Config,
     session::Session,
-    tools::ToolName,
 };
 
 const HTTP_MAX_RETRIES: u32 = 3;
@@ -38,6 +37,7 @@ async fn main() -> Result<()> {
 
     let config = Config::load()?;
     let context_size = config.provider.model.context_size;
+    let tools = config.tools;
     let allowed_hosts = config.allowed_hosts;
     info!(
         "starting with model {}, context size {context_size}",
@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
     if config.channels.telegram.enabled {
         let model = model.clone();
         let preamble = config.preamble.clone();
+        let tools = tools.clone();
         let allowed_hosts = allowed_hosts.clone();
         tasks.spawn(telegram::serve(
             telegram::Telegram::new(
@@ -77,6 +78,7 @@ async fn main() -> Result<()> {
             move |channel| {
                 let model = model.clone();
                 let preamble = preamble.clone();
+                let tools = tools.clone();
                 let allowed_hosts = allowed_hosts.clone();
                 async move {
                     Session::builder(
@@ -84,7 +86,7 @@ async fn main() -> Result<()> {
                         &preamble,
                         model,
                         context_size,
-                        ToolName::ALL,
+                        tools,
                         allowed_hosts,
                     )
                     .root()?
@@ -101,6 +103,7 @@ async fn main() -> Result<()> {
         tasks.spawn(socket::serve(move |channel| {
             let model = model.clone();
             let preamble = preamble.clone();
+            let tools = tools.clone();
             let allowed_hosts = allowed_hosts.clone();
             async move {
                 Session::builder(
@@ -108,7 +111,7 @@ async fn main() -> Result<()> {
                     &preamble,
                     model,
                     context_size,
-                    ToolName::ALL,
+                    tools,
                     allowed_hosts,
                 )
                 .root()?
