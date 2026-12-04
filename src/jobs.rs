@@ -20,19 +20,25 @@ pub async fn serve(
     }
 
     // inclusive, so a fire time exactly at startup is still due
+    let now = Zoned::now();
     let mut next_fire: Vec<Zoned> = jobs
         .iter()
         .map(|job| {
-            job.cron
-                .find_next_occurrence(&Zoned::now(), true)
-                .with_context(|| {
-                    format!(
-                        "job '{}' never fires with expression '{}'",
-                        job.name, job.cron
-                    )
-                })
+            job.cron.find_next_occurrence(&now, true).with_context(|| {
+                format!(
+                    "job '{}' never fires with expression '{}'",
+                    job.name, job.cron
+                )
+            })
         })
         .collect::<Result<_>>()?;
+    let schedule = jobs
+        .iter()
+        .zip(&next_fire)
+        .map(|(job, fire)| format!("{} {}", job.name, fire.datetime()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    info!("scheduled {schedule}");
 
     loop {
         let (index, fire) = next_fire
@@ -45,9 +51,7 @@ pub async fn serve(
         sleep(wait).await;
 
         let job = &jobs[index];
-        if let Err(err) = run(job, &model, context_size, &preamble).await {
-            warn!("job {} failed ({err:#})", job.name);
-        }
+        run(job, &model, context_size, &preamble).await;
         // exclusive, as inclusive would return the fired time right back and spin
         next_fire[index] = job
             .cron
@@ -57,26 +61,26 @@ pub async fn serve(
 }
 
 #[tracing::instrument(name = "job run", skip_all, fields(job = %job.name))]
-async fn run(
-    job: &Job,
-    model: &DynModel<Completion>,
-    context_size: u64,
-    preamble: &str,
-) -> Result<()> {
+async fn run(job: &Job, model: &DynModel<Completion>, context_size: u64, preamble: &str) {
     info!("starting");
-    Session::builder(
-        Oneshot::new(job.prompt.clone()),
-        preamble,
-        model.clone(),
-        context_size,
-        job.tools.clone(),
-        job.allowed_hosts.clone(),
-    )
-    .named(&job.name)?
-    .serve()
-    .await?;
-    info!("finished");
-    Ok(())
+    let outcome = async {
+        Session::builder(
+            Oneshot::new(job.prompt.clone()),
+            preamble,
+            model.clone(),
+            context_size,
+            job.tools.clone(),
+            job.allowed_hosts.clone(),
+        )
+        .named(&job.name)?
+        .serve()
+        .await
+    }
+    .await;
+    match outcome {
+        Ok(_) => info!("finished"),
+        Err(err) => warn!("failed ({err:#})"),
+    }
 }
 
 #[cfg(test)]
