@@ -24,7 +24,11 @@ const HTTP_MAX_RETRIES: u32 = 3;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    dotenv::dotenv()?;
+    if let Err(err) = dotenv::dotenv()
+        && !err.not_found()
+    {
+        return Err(err.into());
+    }
 
     tracing_subscriber::registry()
         .with(
