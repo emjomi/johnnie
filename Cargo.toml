@@ -34,5 +34,4 @@ rig = { version = "0.44.0", features = ["test-utils"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
-codegen-units = 1
-lto = "fat"
+lto = "thin"
