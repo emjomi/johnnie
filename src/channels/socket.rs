@@ -40,7 +40,10 @@ where
 
 async fn bind() -> Result<UnixListener> {
     let dir = runtime_path()?;
-    fs::create_dir_all(&dir)
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
         .await
         .with_context(|| format!("create runtime dir {}", dir.display()))?;
     let path = socket_path()?;
