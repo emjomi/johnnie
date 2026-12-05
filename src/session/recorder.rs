@@ -19,8 +19,6 @@ use tokio::io::AsyncWriteExt;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::session::lock;
-
 #[derive(Serialize)]
 struct Source {
     timestamp: Zoned,
@@ -180,15 +178,28 @@ impl Recorder {
     }
 
     pub fn live(&self) -> Vec<Message> {
-        lock(&self.shared).live.clone()
+        self.shared
+            .lock()
+            .expect("recorder state lock is never poisoned")
+            .live
+            .clone()
     }
 
     pub fn take_notices(&self) -> Vec<String> {
-        std::mem::take(&mut lock(&self.shared).notices)
+        std::mem::take(
+            &mut self
+                .shared
+                .lock()
+                .expect("recorder state lock is never poisoned")
+                .notices,
+        )
     }
 
     pub fn note_compaction(&self, summary: Summary, tokens_before: u64, usage: Usage) {
-        let mut shared = lock(&self.shared);
+        let mut shared = self
+            .shared
+            .lock()
+            .expect("recorder state lock is never poisoned");
         shared.notices.push(summary.text.clone());
         shared.run.latest = Some(summary.clone());
         shared.run.pending = Some(Compaction {
@@ -222,7 +233,10 @@ impl AgentHook for Recorder {
     ) -> CompletionCallAction {
         let source = Source::now(self.id, self.parent_id);
         let (mut entries, cut) = {
-            let shared = &mut *lock(&self.shared);
+            let shared = &mut *self
+                .shared
+                .lock()
+                .expect("recorder state lock is never poisoned");
             let run = &mut shared.run;
             if event.turn == 1 {
                 run.base = event.history.len();
@@ -265,7 +279,9 @@ impl AgentHook for Recorder {
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
-        lock(&self.shared)
+        self.shared
+            .lock()
+            .expect("recorder state lock is never poisoned")
             .run
             .tally
             .push_back((event.turn, event.usage));
@@ -276,7 +292,10 @@ impl AgentHook for Recorder {
     async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
         let source = Source::now(self.id, self.parent_id);
         let entries = {
-            let shared = &mut *lock(&self.shared);
+            let shared = &mut *self
+                .shared
+                .lock()
+                .expect("recorder state lock is never poisoned");
             let run = &mut shared.run;
             let committed = event.messages.unwrap_or_default();
             let remainder = &committed[run.written.min(committed.len())..];

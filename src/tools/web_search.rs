@@ -77,7 +77,8 @@ impl PortableTool for WebSearch {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(WebSearchArgs)).expect("invalid schema")
+        serde_json::to_value(schemars::schema_for!(WebSearchArgs))
+            .expect("args schema always serializes to JSON")
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {

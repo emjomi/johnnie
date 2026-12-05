@@ -108,7 +108,8 @@ impl PortableTool for RunBash {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(RunBashArgs)).expect("invalid schema")
+        serde_json::to_value(schemars::schema_for!(RunBashArgs))
+            .expect("args schema always serializes to JSON")
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {

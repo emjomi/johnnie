@@ -43,7 +43,7 @@ pub struct WebFetch;
 fn cached_page(url: &str) -> Option<Arc<str>> {
     WEB_FETCH_CACHE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("web_fetch cache lock is never poisoned")
         .get_mut(url)
         .filter(|page| page.is_fresh())
         .map(|page| {
@@ -72,7 +72,7 @@ fn convert_page(content_type: &str, text: &str) -> String {
 fn cache_page(url: &str, content: String) {
     let mut pages = WEB_FETCH_CACHE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .expect("web_fetch cache lock is never poisoned");
     pages.retain(|_, page| page.is_fresh());
     pages.insert(
         url.to_string(),
@@ -99,7 +99,8 @@ impl PortableTool for WebFetch {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::to_value(schemars::schema_for!(WebFetchArgs)).expect("invalid schema")
+        serde_json::to_value(schemars::schema_for!(WebFetchArgs))
+            .expect("args schema always serializes to JSON")
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
@@ -157,10 +158,12 @@ impl PortableTool for WebFetch {
         if let Some(media) = media_output(&body) {
             return Ok(media);
         }
-        let content = match std::str::from_utf8(&body) {
-            Ok(text) => convert_page(&content_type, text),
-            Err(_) => "This undecodable binary file cannot be shown.".to_string(),
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return Ok(ToolOutput::text(
+                "This undecodable binary file cannot be shown.",
+            ));
         };
+        let content = convert_page(&content_type, text);
         let page = paginate(&content, args.start_index);
         cache_page(&args.url, content);
         Ok(ToolOutput::text(page))

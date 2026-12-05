@@ -142,7 +142,9 @@ where
         .serve_connection(TokioIo::new(sandbox), service)
         .with_upgrades()
         .await?;
-    let mut tasks = tasks.into_inner().expect("proxy tasks mutex poisoned");
+    let mut tasks = tasks
+        .into_inner()
+        .expect("proxy tasks lock is never poisoned");
     while tasks.join_next().await.is_some() {}
     Ok(())
 }
@@ -201,7 +203,7 @@ async fn handle_request(
 }
 
 fn spawn(tasks: &Mutex<JoinSet<()>>, task: impl Future<Output = ()> + Send + 'static) {
-    let mut tasks = tasks.lock().expect("proxy tasks mutex poisoned");
+    let mut tasks = tasks.lock().expect("proxy tasks lock is never poisoned");
     while tasks.try_join_next().is_some() {}
     tasks.spawn(task);
 }

@@ -1,9 +1,6 @@
 use std::sync::Mutex;
 
-use crate::session::{
-    lock,
-    recorder::{Recorder, Summary},
-};
+use crate::session::recorder::{Recorder, Summary};
 use rig::{
     DynModel,
     agent::{
@@ -122,7 +119,10 @@ impl Compactor {
         };
         self.recorder
             .note_compaction(summary.clone(), tokens_before, response.usage);
-        lock(&self.state).in_force = Some(summary.clone());
+        self.state
+            .lock()
+            .expect("compactor state lock is never poisoned")
+            .in_force = Some(summary.clone());
         info!("compacted {covered} leading messages");
         Some(summary)
     }
@@ -134,7 +134,10 @@ impl AgentHook for Compactor {
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
-        lock(&self.state).tokens = event.usage.total_tokens;
+        self.state
+            .lock()
+            .expect("compactor state lock is never poisoned")
+            .tokens = event.usage.total_tokens;
         ModelTurnAction::continue_run()
     }
 
@@ -146,7 +149,10 @@ impl AgentHook for Compactor {
         // a patch reaches only the call it is made for, so an in-force summary
         // is re-applied to every later call of the turn
         let (mut in_force, tokens) = {
-            let state = lock(&self.state);
+            let state = self
+                .state
+                .lock()
+                .expect("compactor state lock is never poisoned");
             (
                 state.in_force.clone(),
                 state
@@ -177,7 +183,10 @@ impl AgentHook for Compactor {
     // tail again — a run dropped before settling keeps its summary in force, and
     // the next turn starts from that same view
     async fn on_run_settled(&self, _ctx: &HookContext, event: RunSettled<'_>) {
-        let mut state = lock(&self.state);
+        let mut state = self
+            .state
+            .lock()
+            .expect("compactor state lock is never poisoned");
         // the tallied tokens belonged to the replaced transcript — forgotten,
         // they never make the next turn summarize its own summary
         if matches!(event.outcome, SettledOutcome::Error(_)) && state.in_force.is_some() {

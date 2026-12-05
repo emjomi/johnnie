@@ -71,8 +71,8 @@ impl PortableTool for SpawnAgent {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        let mut schema =
-            serde_json::to_value(schemars::schema_for!(SpawnAgentArgs)).expect("invalid schema");
+        let mut schema = serde_json::to_value(schemars::schema_for!(SpawnAgentArgs))
+            .expect("args schema always serializes to JSON");
         // narrow the inlined enum to the caller's own tools, as the model may not
         // delegate what it does not have
         let items = schema["properties"]["tools"]["items"]

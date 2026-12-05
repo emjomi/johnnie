@@ -1,12 +1,7 @@
 pub mod compactor;
 pub mod recorder;
 
-use std::{
-    collections::HashSet,
-    env, io,
-    path::PathBuf,
-    sync::{Mutex, MutexGuard},
-};
+use std::{collections::HashSet, env, io, path::PathBuf};
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -32,12 +27,6 @@ use compactor::Compactor;
 const MAX_TURNS: usize = 1000;
 
 pub const TRANSCRIPT: &str = "transcript.jsonl";
-
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 pub fn session_path(name: &str) -> io::Result<PathBuf> {
     let state = match xdg_dir(env::var_os("XDG_STATE_HOME")) {
