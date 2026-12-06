@@ -11,8 +11,7 @@ use johnnie::Outgoing;
 use super::Channel;
 
 const RICH_LIMIT: usize = 32_768;
-// half of `RICH_LIMIT` keeps `Part::blocks`' body budget positive, so every
-// block fits one API message
+// half of `RICH_LIMIT` keeps `Part::blocks`' body budget positive
 const SUMMARY_ARGS_LIMIT: usize = RICH_LIMIT / 2;
 const BLOCK_SEP: &str = "\n\n";
 const DRAFT_INTERVAL: Duration = Duration::from_secs(1);
@@ -95,22 +94,20 @@ enum Part {
 
 impl Part {
     fn as_details(&self) -> Option<(String, String)> {
-        let body = |summary: &str, text: &str| {
-            let body = text.trim();
-            (!body.is_empty()).then(|| (summary.to_string(), neutralize(body)))
-        };
-        match self {
-            Self::Text(_) => None,
-            Self::Reasoning(text) => body("Thinking", text),
+        let (summary, body) = match self {
+            Self::Text(_) => return None,
+            Self::Reasoning(text) => ("Thinking".to_string(), text.trim()),
             Self::Tool {
                 name, args, output, ..
-            } => output
-                .as_deref()
-                .map(str::trim)
-                .filter(|body| !body.is_empty())
-                .map(|body| (tool_summary(name, args), neutralize(body))),
-            Self::Compacting(summary) => body("Compacting", summary),
-        }
+            } => (tool_summary(name, args), output.as_deref()?.trim()),
+            Self::Compacting(summary) => ("Compacting".to_string(), summary.trim()),
+        };
+        (!body.is_empty()).then(|| {
+            (
+                neutralize_closing(&summary, &["summary", "details"]),
+                neutralize_closing(&neutralize(body), &["details"]),
+            )
+        })
     }
     fn bare(&self) -> String {
         match self {
@@ -173,7 +170,7 @@ pub struct Telegram {
     draft_id: u64,
     last_draft: Option<Instant>,
     parts: Vec<Part>,
-    // a draft deliberately previews only `parts`, never a deferred message
+    // a draft previews only `parts`, never a deferred message
     deferred: Vec<String>,
 }
 
@@ -200,25 +197,35 @@ impl Telegram {
             warn!("setMyCommands failed ({err:#})");
         }
     }
-    async fn post(&self, method: &str, body: &Value) -> Result<()> {
-        // Don't expose the bot token in errors.
-        let response: ApiResponse<Value> = self
-            .client
-            .post(format!("{}/{method}", self.bot_url))
-            .json(body)
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<Option<T>> {
+        // keep the bot token out of error messages
+        let response: ApiResponse<T> = request
             .send()
             .await
             .map_err(|err| err.without_url())
-            .context(format!("{method} request"))?
+            .with_context(|| format!("{method} request"))?
             .error_for_status()
             .map_err(|err| err.without_url())
-            .context(format!("{method} status"))?
+            .with_context(|| format!("{method} status"))?
             .json()
             .await
             .map_err(|err| err.without_url())
-            .context(format!("{method} body"))?;
+            .with_context(|| format!("{method} body"))?;
 
-        response.into_result(method)?;
+        response.into_result(method)
+    }
+    async fn post(&self, method: &str, body: &Value) -> Result<()> {
+        self.request::<Value>(
+            method,
+            self.client
+                .post(format!("{}/{method}", self.bot_url))
+                .json(body),
+        )
+        .await?;
         Ok(())
     }
     async fn send_draft(&self, draft_id: u64, markdown: &str) -> Result<()> {
@@ -237,24 +244,20 @@ impl Telegram {
         self.post("sendRichMessage", &body).await
     }
     async fn get_updates(&self, timeout: u64) -> Result<Vec<Update>> {
-        let response: ApiResponse<Vec<Update>> = self
-            .client
-            .get(format!("{}/getUpdates", self.bot_url))
-            .query(&[
-                ("offset", self.offset),
-                ("limit", 100),
-                ("timeout", timeout as i64),
-            ])
-            .send()
-            .await
-            .map_err(|err| err.without_url())?
-            .error_for_status()
-            .map_err(|err| err.without_url())?
-            .json()
-            .await
-            .map_err(|err| err.without_url())?;
+        let updates = self
+            .request(
+                "getUpdates",
+                self.client
+                    .get(format!("{}/getUpdates", self.bot_url))
+                    .query(&[
+                        ("offset", self.offset),
+                        ("limit", 100),
+                        ("timeout", timeout as i64),
+                    ]),
+            )
+            .await?;
 
-        Ok(response.into_result("getUpdates")?.unwrap_or_default())
+        Ok(updates.unwrap_or_default())
     }
     async fn drain_updates(&mut self) {
         loop {
@@ -275,6 +278,9 @@ impl Telegram {
         let Some(part) = self.merge(part) else {
             return;
         };
+        if part.is_blank() {
+            return;
+        }
         if self.opens_message(&part)
             && let Err(err) = self.flush().await
         {
@@ -293,12 +299,8 @@ impl Telegram {
         }
     }
     fn opens_message(&self, part: &Part) -> bool {
-        if part.is_blank() {
-            return false;
-        }
-        // no message may be delivered while one of its tool calls still awaits
-        // its result; rig never surfaces a dropped call's result, so such a
-        // call waits all the way to `end_turn`
+        // rig never surfaces a dropped call's result, so an unanswered tool
+        // call must keep its message open until `end_turn`
         if self
             .parts
             .iter()
@@ -309,7 +311,7 @@ impl Telegram {
         // an answer must not be buried under the activity that led up to it
         matches!(part, Part::Text(_)) || self.over_the_limit()
     }
-    // whole-render widths understate the packed width, good enough to trigger a cut
+    // whole-render widths understate packed width, good enough to trigger a cut
     fn over_the_limit(&self) -> bool {
         let mut len = 0;
         for part in &self.parts {
@@ -352,15 +354,13 @@ impl Telegram {
         for (i, message) in messages.iter().enumerate() {
             match self.send_message(message).await {
                 Ok(()) => sent += 1,
-                // stop at the first retryable failure, as no message may overtake
-                // one that still awaits its delivery
+                // stop on the first retryable error to preserve message ordering
                 Err(err) if is_retryable(&err) => {
                     deferred = Some(i);
                     failure = Some(err);
                     break;
                 }
-                // a failure the API will repeat refuses this message forever, so
-                // drop it alone and still deliver everything behind it
+                // permanent API refusals drop only the offending message
                 Err(err) => {
                     warn!("dropped an undeliverable message ({err:#})");
                     failure = Some(err);
@@ -372,7 +372,6 @@ impl Telegram {
         }
 
         if sent > 0 {
-            // only a delivered message rotates the draft id the next one animates under
             self.draft_id += 1;
             self.last_draft = None;
         }
@@ -388,7 +387,9 @@ impl Telegram {
         }
 
         let markdown = self.draft_preview();
-        if markdown.is_empty() {
+        // a rich message with no visible text (such as a lone heading, list
+        // marker, or code fence) is rejected with RICH_MESSAGE_EMPTY
+        if !has_draft_content(&markdown) {
             return;
         }
 
@@ -433,11 +434,58 @@ impl Telegram {
     }
 }
 
-// escapes everything Telegram parses in rich markdown: entities, tags, media syntax
 fn neutralize(s: &str) -> String {
-    s.replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace("![", "[")
+    s.replace("![", "[")
+}
+
+fn neutralize_closing(s: &str, tags: &[&str]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("</") {
+        out.push_str(&rest[..pos + 2]);
+        rest = &rest[pos + 2..];
+        if tags.iter().any(|tag| {
+            rest.get(..tag.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(tag))
+                && rest[tag.len()..].trim_start().starts_with('>')
+        }) {
+            out.push('\u{200b}');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_draft_content(markdown: &str) -> bool {
+    markdown.lines().any(|line| {
+        let mut s = line.trim();
+        while let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        }
+        s = s.trim_start_matches('#').trim_start();
+        for bullet in ["-", "*", "+"] {
+            if let Some(rest) = s.strip_prefix(bullet)
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                s = rest.trim_start();
+                break;
+            }
+        }
+        let digits = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if digits.len() < s.len()
+            && let Some(rest) = digits.strip_prefix('.')
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            s = rest.trim_start();
+        }
+        let is_fence = ["`", "~"].into_iter().any(|ch| {
+            let rest = s.trim_start_matches(ch);
+            s.len() - rest.len() >= 3 && !rest.contains(ch)
+        });
+        !is_fence
+            && s.chars()
+                .any(|c| c.is_alphanumeric() || (!c.is_ascii() && !c.is_whitespace()))
+    })
 }
 
 fn tool_summary(name: &str, args: &str) -> String {
@@ -451,7 +499,6 @@ fn ellipsize(s: &str, width: usize) -> String {
         return s.to_string();
     }
     let mut cut: String = s.chars().take(width - 1).collect();
-    cut.truncate(cut.len() - entity_tail(&cut));
     cut.push('…');
     cut
 }
@@ -461,8 +508,7 @@ fn details(open: bool, summary: &str, body: &str) -> String {
     format!("<details{open}><summary>{summary}</summary>\n{body}\n</details>")
 }
 
-// splits `s` into non-empty pieces of at most `max` chars, preferring line
-// breaks and sparing a supported HTML entity from the cut
+// splits `s` into non-empty pieces of at most `max` chars, preferring line breaks
 fn split(s: &str, max: usize) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
@@ -472,12 +518,8 @@ fn split(s: &str, max: usize) -> Vec<String> {
         if line.chars().count() > max {
             for char in line.chars() {
                 if piece_len + 1 > max && piece_len > 0 {
-                    piece_len = carry_tail(&mut pieces, &mut piece);
-                    // an entity too wide for `max` is a piece of its own
-                    if piece_len + 1 > max {
-                        pieces.push(std::mem::take(&mut piece));
-                        piece_len = 0;
-                    }
+                    pieces.push(std::mem::take(&mut piece));
+                    piece_len = 0;
                 }
                 piece.push(char);
                 piece_len += 1;
@@ -485,12 +527,8 @@ fn split(s: &str, max: usize) -> Vec<String> {
         } else {
             let unit_len = line.chars().count();
             if piece_len + unit_len > max && piece_len > 0 {
-                piece_len = carry_tail(&mut pieces, &mut piece);
-                // a near-`max` line cannot share a piece with the carried entity
-                if piece_len + unit_len > max {
-                    pieces.push(std::mem::take(&mut piece));
-                    piece_len = 0;
-                }
+                pieces.push(std::mem::take(&mut piece));
+                piece_len = 0;
             }
             piece.push_str(line);
             piece_len += unit_len;
@@ -502,31 +540,6 @@ fn split(s: &str, max: usize) -> Vec<String> {
     }
 
     pieces
-}
-
-// flushes the finished front of `piece`, keeping its incomplete entity tail
-// for the next piece; returns the carry's width
-fn carry_tail(pieces: &mut Vec<String>, piece: &mut String) -> usize {
-    let carry = piece.split_off(piece.len() - entity_tail(piece));
-    if !piece.is_empty() {
-        pieces.push(std::mem::take(piece));
-    }
-    *piece = carry;
-    piece.chars().count()
-}
-
-fn entity_tail(s: &str) -> usize {
-    let Some(amp) = s.rfind('&') else {
-        return 0;
-    };
-
-    let tail = &s[amp..];
-
-    match tail {
-        "&amp;" | "&lt;" | "&gt;" => 0,
-        tail if tail.len() <= 4 => tail.len(),
-        _ => 0,
-    }
 }
 
 fn pack(blocks: impl Iterator<Item = String>) -> Vec<String> {
@@ -552,9 +565,7 @@ fn pack(blocks: impl Iterator<Item = String>) -> Vec<String> {
     messages
 }
 
-// a transport failure, a 5xx and a 429 (throttle) or 409 (competing poller)
-// are worth another try; every other 4xx will repeat — and so will an
-// `ok: false` on a success status, which names no status to say otherwise
+// a transport failure, 5xx, 429, or 409 is retryable; other 4xx and `ok: false` are fatal
 fn is_retryable(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
@@ -573,8 +584,7 @@ fn backoff(retries: u32) -> Duration {
         .min(RETRY_CAP)
 }
 
-// Telegram marks a command with a `bot_command` entity at offset 0; the first
-// token may carry an `@botname` suffix
+// Telegram marks commands with a `bot_command` entity at offset 0 (optionally `@botname`)
 fn is_command(text: &str, entities: Option<&[Entity]>, name: &str) -> bool {
     let command = format!("/{name}");
     entities
@@ -610,7 +620,7 @@ impl Channel for Telegram {
                         return Err(err);
                     }
 
-                    // a stall opens with its reason once
+                    // log each stall once on its first failure
                     if retries == 0 {
                         warn!("get_updates failed ({err:#}), retrying with backoff");
                     } else {
@@ -636,13 +646,12 @@ impl Channel for Telegram {
                     continue;
                 };
                 if is_command(&text, message.entities.as_deref(), NEW_COMMAND) {
-                    // a mid-turn `/new` lands here only after its turn, and the ack queues
-                    // behind anything a failed flush deferred
+                    // queue the ack behind any pending or deferred messages before flushing
+                    let pending = self.take_messages();
+                    self.deferred.extend(pending);
+                    self.deferred.push(NEW_SESSION_ACK.to_string());
                     if let Err(err) = self.flush().await {
                         warn!("message failed ({err:#})");
-                    }
-                    if let Err(err) = self.send_message(NEW_SESSION_ACK).await {
-                        warn!("failed to ack /new ({err:#})");
                     }
                     return Ok(None);
                 }
@@ -876,7 +885,7 @@ mod tests {
         let text = r#"a < b && c ![x](http://d/e.png);"#;
         assert_eq!(
             Part::Text(text.into()).render(false),
-            r#"a &lt; b && c [x](http://d/e.png);"#
+            r#"a < b && c [x](http://d/e.png);"#
         );
         let args = r#"{"command": "a && b < c && `d` ![e](f) \g"}"#;
         assert_eq!(
@@ -886,6 +895,14 @@ mod tests {
         assert_eq!(
             tool_summary("run_bash", r"grep -o '^[A-Z_]*' .env && sort"),
             r"run\_bash `grep -o '^[A-Z_]*' .env && sort`"
+        );
+        assert_eq!(
+            Part::Reasoning("a </details> </DETAILS> </details > b".into()).render(false),
+            "<details><summary>Thinking</summary>\na </\u{200b}details> </\u{200b}DETAILS> </\u{200b}details > b\n</details>"
+        );
+        assert_eq!(
+            tool("</summary></details>", "out").render(false),
+            "<details><summary>run\\_bash `</\u{200b}summary></\u{200b}details>`</summary>\nout\n</details>"
         );
     }
 
@@ -963,7 +980,7 @@ mod tests {
 
     #[test]
     fn split_never_yields_empty_or_overlong_pieces() {
-        // each case is a line ending in a bare `&` followed by a line near `max`
+        // lines around `max` chars and lines exceeding `max` split without loss or empty pieces
         for (max, head, line) in [
             (10, 6, 10),
             (10, 9, 10),
@@ -1210,6 +1227,50 @@ mod tests {
         );
     }
 
+    // marker-only previews are rejected as empty by the API, while numbers and emoji are valid content
+    #[tokio::test]
+    async fn a_marker_only_preview_never_opens_a_draft() {
+        let (url, seen) = bot_api().await;
+        let mut channel = live_channel(&format!("http://{url}"));
+        channel.last_draft = None;
+
+        for marker in [
+            "",
+            "#",
+            "##",
+            "-",
+            "* ",
+            "1.",
+            "1.\n2.",
+            "> ",
+            "> 1.",
+            "```",
+            "```rust",
+            "~~~python",
+        ] {
+            channel.parts = vec![text(marker)];
+            channel.draft().await;
+            channel.last_draft = None;
+        }
+        assert!(
+            seen.lock()
+                .await
+                .iter()
+                .all(|(method, _)| method != "sendRichMessageDraft"),
+            "a marker alone is an empty message, not a preview"
+        );
+
+        for valid in ["# Heading", "42", "👍"] {
+            channel.parts = vec![text(valid)];
+            channel.draft().await;
+            channel.last_draft = None;
+            assert_eq!(
+                *seen.lock().await.last().unwrap(),
+                ("sendRichMessageDraft".into(), valid.into())
+            );
+        }
+    }
+
     // a failed flush defers, not loses — the deferred message goes out first
     // once the API is back
     #[tokio::test]
@@ -1318,6 +1379,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_new_command_defers_its_ack_behind_a_throttled_message() {
+        let (url, seen) = api(NEW_UPDATE, SEND_THROTTLED).await;
+        let mut channel = live_channel(&format!("http://{url}"));
+        channel.offset = 1;
+        channel.deferred.push("deferred".to_string());
+
+        assert_eq!(channel.recv().await.unwrap(), None);
+        assert_eq!(
+            *seen.lock().await,
+            [
+                ("getUpdates".to_string(), String::new()),
+                ("sendRichMessage".to_string(), "deferred".to_string()),
+            ]
+        );
+        assert_eq!(channel.deferred, ["deferred", NEW_SESSION_ACK]);
+    }
+
     #[test]
     fn a_draft_previews_the_message_it_will_become() {
         let turn = || {
@@ -1384,12 +1463,22 @@ mod tests {
         assert_eq!(channel.parts.len(), 2);
     }
 
-    #[test]
-    fn a_blank_part_never_opens_a_message() {
-        let channel = telegram(vec![tool("{}", "out")]);
-        assert!(!channel.opens_message(&Part::Text(" ".into())));
-        assert!(!channel.opens_message(&Part::Reasoning("\n".into())));
-        assert!(!channel.opens_message(&Part::Compacting("".into())));
+    #[tokio::test]
+    async fn a_blank_part_never_opens_a_message() {
+        let mut channel = telegram(vec![tool("{}", "out")]);
+        channel.stream(Part::Text(" ".into())).await;
+        channel.stream(Part::Reasoning("\n".into())).await;
+        channel.stream(Part::Compacting("".into())).await;
+        assert_eq!(channel.parts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_leading_blank_text_chunk_does_not_suppress_the_cut() {
+        let messages = delivered(vec![tool("{}", "out"), text(" \n"), text("answer")]).await;
+        assert_eq!(
+            messages,
+            vec![tool("{}", "out").render(false), "answer".into()]
+        );
     }
 
     #[tokio::test]
