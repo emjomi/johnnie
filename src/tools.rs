@@ -5,6 +5,7 @@ pub mod web_fetch;
 pub mod web_search;
 
 use std::{
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -24,7 +25,7 @@ use uuid::Uuid;
 pub(crate) use run_bash::EgressPolicy;
 
 pub const COMMON_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-pub const TOOL_OUTPUT_LIMIT: usize = 16_000;
+pub const TOOL_OUTPUT_LIMIT: usize = 32 * 1024;
 
 // the path the session workspace is known by inside the sandbox —
 // `run_bash` binds it there, `read_file` maps paths under it back
@@ -71,7 +72,7 @@ pub fn carried_image_types() -> String {
 }
 
 // the one sniff both readers run — `None` means the bytes are text, whose
-// reading each tool owns (`paginate` for a file, `convert_page` for a page)
+// reading each tool owns (`Pagination::paginate` for a file, `convert_page` then `Pagination::paginate` for a page)
 pub fn media_output(bytes: &[u8]) -> Option<ToolOutput> {
     let mime = infer::get(bytes)
         .filter(|kind| kind.matcher_type() != infer::MatcherType::Text)?
@@ -115,35 +116,50 @@ pub fn web_status_error(status: reqwest::StatusCode) -> ToolExecutionError {
     ToolExecutionError::new(kind, format!("Request failed: {status}"))
 }
 
-// the one page format both readers serve
-pub fn paginate(content: &str, start_index: Option<usize>) -> String {
-    if content.is_empty() {
-        return "The document is empty.".to_string();
-    }
+#[derive(Debug, Default, Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+pub struct Pagination {
+    /// First character to read (defaults to 1).
+    pub start: Option<NonZeroUsize>,
+    /// Maximum number of characters to read.
+    #[schemars(range(max = TOOL_OUTPUT_LIMIT))]
+    pub limit: Option<NonZeroUsize>,
+}
 
-    let total = content.chars().count();
-    let start = start_index.unwrap_or(0);
+impl Pagination {
+    // the one page format both readers serve
+    pub fn paginate(self, content: &str) -> String {
+        if content.is_empty() {
+            return "The document is empty.".to_string();
+        }
 
-    if start >= total {
-        return format!(
-            "Nothing to read at start_index {start}: the document has {total} characters."
-        );
-    }
+        let first = self.start.map_or(1, NonZeroUsize::get);
+        let mut chars = content.char_indices();
+        let mut total = 0;
+        let Some((start_byte, _)) = chars.by_ref().inspect(|_| total += 1).nth(first - 1) else {
+            let noun = if total == 1 {
+                "character"
+            } else {
+                "characters"
+            };
+            return format!(
+                "Nothing to read at start {first}, as the document has {total} {noun}."
+            );
+        };
 
-    let page: String = content
-        .chars()
-        .skip(start)
-        .take(TOOL_OUTPUT_LIMIT)
-        .collect();
-    let end = start + page.chars().count();
+        let max_chars = self
+            .limit
+            .map_or(TOOL_OUTPUT_LIMIT, |n| n.get().min(TOOL_OUTPUT_LIMIT));
+        let Some((end_byte, _)) = chars.nth(max_chars - 1) else {
+            return content[start_byte..].to_string();
+        };
 
-    if end == total {
-        page
-    } else {
+        let page = &content[start_byte..end_byte];
+        let last = first + max_chars - 1;
+        let total = last + 1 + chars.count();
+
         format!(
-            "Content too long. Pass `start_index={end}` to continue. \
-            Characters {start}-{} of {total}:\n\n{page}",
-            end - 1,
+            "Showing characters {first}-{last} of {total}. Pass `start={}` to continue:\n\n{page}",
+            last + 1,
         )
     }
 }
@@ -208,12 +224,21 @@ mod tests {
         tool::{PortableTool, ToolContext, ToolErrorKind, server::ToolServer},
     };
 
+    use std::num::NonZeroUsize;
+
     use super::EgressPolicy;
     use super::{
-        TOOL_OUTPUT_LIMIT, ToolName, Uuid, carried_image_types, media_output, paginate, read_file,
-        run_bash, spawn_agent, web_fetch, web_search, web_status_error,
+        Pagination, TOOL_OUTPUT_LIMIT, ToolName, Uuid, carried_image_types, media_output,
+        read_file, run_bash, spawn_agent, web_fetch, web_search, web_status_error,
     };
     use crate::test_utils::{HEIF_STUB, MP4_STUB, PNG_1PX, all_tools};
+
+    fn page(start: Option<usize>, limit: Option<usize>) -> Pagination {
+        Pagination {
+            start: start.map(|n| NonZeroUsize::new(n).unwrap()),
+            limit: limit.map(|n| NonZeroUsize::new(n).unwrap()),
+        }
+    }
 
     #[test]
     fn the_description_spells_the_carried_image_types_exactly() {
@@ -330,66 +355,121 @@ mod tests {
     }
 
     #[test]
-    fn content_up_to_the_limit_comes_back_untouched() {
-        let content = doc(TOOL_OUTPUT_LIMIT);
-        assert_eq!(paginate(&content, None), content);
+    fn pagination_flattens_into_reader_schemas() {
+        let read_schema = read_file::ReadFile::new(std::path::PathBuf::new()).parameters();
+        let fetch_schema = web_fetch::WebFetch.parameters();
+
+        for (schema, required) in [(read_schema, "path"), (fetch_schema, "url")] {
+            let props = schema["properties"].as_object().unwrap();
+            assert!(props.contains_key(required), "{schema}");
+            assert!(props.contains_key("start"), "{schema}");
+            assert!(props.contains_key("limit"), "{schema}");
+            assert_eq!(props["start"]["minimum"], 1, "{schema}");
+            assert_eq!(props["limit"]["minimum"], 1, "{schema}");
+            assert_eq!(props["limit"]["maximum"], TOOL_OUTPUT_LIMIT, "{schema}");
+            assert!(!props.contains_key("pagination"), "{schema}");
+            assert_eq!(schema["required"], serde_json::json!([required]));
+        }
     }
 
     #[test]
-    fn a_cut_page_points_at_the_next_start_index() {
-        let content = doc(TOOL_OUTPUT_LIMIT * 3);
-        let page = paginate(&content, Some(0));
-        assert_eq!(body(&page).chars().count(), TOOL_OUTPUT_LIMIT);
+    fn pagination_rejects_zero_start_and_limit() {
+        for field in ["start", "limit"] {
+            let err =
+                serde_json::from_value::<Pagination>(serde_json::json!({ field: 0 })).unwrap_err();
+            assert!(err.is_data(), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn pagination_caps_limit_at_tool_output_limit() {
+        let content = doc(TOOL_OUTPUT_LIMIT + 10);
+        let first = page(None, Some(TOOL_OUTPUT_LIMIT + 5)).paginate(&content);
+        assert_eq!(body(&first).chars().count(), TOOL_OUTPUT_LIMIT);
         assert!(
-            page.starts_with(&format!(
-                "Content too long. Pass `start_index={TOOL_OUTPUT_LIMIT}` to \
-                continue. Characters 0-{} of {}:",
-                TOOL_OUTPUT_LIMIT - 1,
+            first.starts_with(&format!(
+                "Showing characters 1-{TOOL_OUTPUT_LIMIT} of {}. Pass `start={}` to continue:",
+                TOOL_OUTPUT_LIMIT + 10,
+                TOOL_OUTPUT_LIMIT + 1
+            )),
+            "{first}"
+        );
+    }
+
+    #[test]
+    fn content_up_to_the_limit_comes_back_untouched() {
+        let content = doc(TOOL_OUTPUT_LIMIT);
+        assert_eq!(Pagination::default().paginate(&content), content);
+    }
+
+    #[test]
+    fn a_cut_page_points_at_the_next_start() {
+        let content = doc(TOOL_OUTPUT_LIMIT * 3);
+        let first = page(Some(1), None).paginate(&content);
+        assert_eq!(body(&first).chars().count(), TOOL_OUTPUT_LIMIT);
+        assert!(
+            first.starts_with(&format!(
+                "Showing characters 1-{TOOL_OUTPUT_LIMIT} of {}. Pass `start={}` to continue:",
+                TOOL_OUTPUT_LIMIT * 3,
+                TOOL_OUTPUT_LIMIT + 1
+            )),
+            "{first}"
+        );
+
+        let limited = page(Some(11), Some(25)).paginate(&content);
+        assert_eq!(body(&limited).chars().count(), 25);
+        assert!(
+            limited.starts_with(&format!(
+                "Showing characters 11-35 of {}. Pass `start=36` to continue:",
                 TOOL_OUTPUT_LIMIT * 3
             )),
-            "{page}"
+            "{limited}"
         );
     }
 
     #[test]
     fn the_last_page_carries_no_hint() {
         let content = doc(TOOL_OUTPUT_LIMIT * 3 + 10);
-        let last = paginate(&content, Some(TOOL_OUTPUT_LIMIT * 3));
+        let last = page(Some(TOOL_OUTPUT_LIMIT * 3 + 1), None).paginate(&content);
         assert_eq!(last.chars().count(), 10, "the whole document came back");
-        assert!(!last.contains("start_index"), "{last}");
+        assert!(!last.contains("start="), "{last}");
     }
 
     #[test]
-    fn a_start_index_at_or_past_the_end_is_reported_as_nothing_to_read() {
+    fn a_start_past_the_end_is_reported_as_nothing_to_read() {
         assert_eq!(
-            paginate(&doc(100), Some(100)),
-            "Nothing to read at start_index 100: the document has 100 characters."
+            page(Some(2), None).paginate(&doc(1)),
+            "Nothing to read at start 2, as the document has 1 character."
         );
         assert_eq!(
-            paginate(&doc(100), Some(500)),
-            "Nothing to read at start_index 500: the document has 100 characters."
+            page(Some(101), None).paginate(&doc(100)),
+            "Nothing to read at start 101, as the document has 100 characters."
+        );
+        assert_eq!(
+            page(Some(500), None).paginate(&doc(100)),
+            "Nothing to read at start 500, as the document has 100 characters."
         );
     }
 
     #[test]
     fn an_empty_document_is_reported_as_empty() {
-        assert_eq!(paginate("", None), "The document is empty.");
-        assert_eq!(paginate("", Some(10)), "The document is empty.");
+        assert_eq!(Pagination::default().paginate(""), "The document is empty.");
+        assert_eq!(page(Some(10), None).paginate(""), "The document is empty.");
     }
 
     #[test]
     fn consecutive_pages_cover_the_document_without_gaps_or_multibyte_splits() {
         let content = "привет мир ".repeat(3000);
         let total = content.chars().count();
-        let (mut cursor, mut pages) = (0, 0);
+        let (mut cursor, mut pages) = (1, 0);
         let mut glued = String::new();
 
-        while cursor < total {
-            let page = paginate(&content, Some(cursor));
-            let page = body(&page);
-            assert!(page.chars().count() <= TOOL_OUTPUT_LIMIT, "page {pages}");
-            glued.push_str(page);
-            cursor += page.chars().count();
+        while cursor <= total {
+            let chunk = page(Some(cursor), None).paginate(&content);
+            let chunk = body(&chunk);
+            assert!(chunk.chars().count() <= TOOL_OUTPUT_LIMIT, "page {pages}");
+            glued.push_str(chunk);
+            cursor += chunk.chars().count();
             pages += 1;
         }
 

@@ -28,8 +28,9 @@ use tokio::{
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use super::PROXY_PROBE_HOST;
 use super::policy::{AllowedTarget, EgressPolicy, Host, split_port};
+
+pub(super) const PROXY_PROBE_HOST: &str = "egress-proxy";
 
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -55,10 +56,7 @@ impl Egress {
         std::os::unix::net::SocketAddr::from_pathname(&address).map_err(|err| {
             io::Error::new(
                 err.kind(),
-                format!(
-                    "invalid egress socket path {}; check XDG_RUNTIME_DIR: {err}",
-                    address.display()
-                ),
+                format!("invalid egress socket path {}: {err}", address.display()),
             )
         })?;
         match tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await {
@@ -389,7 +387,7 @@ fn connect_status(err: &io::Error) -> StatusCode {
 // the policy the command broke
 fn refusal(policy: &EgressPolicy, target: &str, why: &str) -> ProxyResponse {
     let body = format!(
-        "johnnie: the egress policy of this run does not open {target}{why}; it opens {policy}\n"
+        "egress-proxy: the egress policy of this run does not open {target}{why}; it opens {policy}\n"
     );
     let mut response = reply(StatusCode::FORBIDDEN, body);
     let headers = response.headers_mut();
@@ -400,7 +398,7 @@ fn refusal(policy: &EgressPolicy, target: &str, why: &str) -> ProxyResponse {
     headers.insert(
         header::HeaderName::from_static("proxy-status"),
         header::HeaderValue::from_static(
-            "johnnie; error=proxy_declined_request; details=\"egress policy\"",
+            "egress-proxy; error=proxy_declined_request; details=\"egress policy\"",
         ),
     );
     response
@@ -1088,7 +1086,10 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("XDG_RUNTIME_DIR"), "{err}");
+        assert!(
+            err.to_string().contains("invalid egress socket path"),
+            "{err}"
+        );
 
         let runtime = PathBuf::from(format!("/{}", "r".repeat(56)));
         let err = Egress::bind_at(&runtime, EgressPolicy::default())

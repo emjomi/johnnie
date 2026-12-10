@@ -18,14 +18,13 @@ use crate::{
 // to stop delegating
 const MAX_SUBAGENT_DEPTH: usize = 3;
 
-const SUBAGENT_PREAMBLE: &str = "You are a subagent working on one delegated task: the task text is all you get, your final message all the caller ever sees. Decide sensible defaults on anything ambiguous and finish with a self-contained report — findings, decisions, follow-ups.";
+const SUBAGENT_PREAMBLE: &str = "You are a subagent working on one delegated task. The task text is all you get, your final message all the caller ever sees. Decide sensible defaults on anything ambiguous and finish with a self-contained report — findings, decisions, follow-ups.";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SpawnAgentArgs {
-    /// The complete task brief. The subagent starts from a clean slate, so
-    /// include every piece of context the task needs.
+    /// Full task prompt with all needed context, since the subagent starts from a clean slate.
     prompt: String,
-    /// The tools to give the subagent.
+    /// Tools to give the subagent.
     tools: Vec<ToolName>,
 }
 
@@ -63,11 +62,7 @@ impl PortableTool for SpawnAgent {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Delegate a self-contained task to an autonomous subagent that works \
-         until done and returns its final report. Use for multi-step work \
-         whose intermediate steps you do not need to see: research, broad \
-         searches, sifting through files."
-            .to_string()
+        "Delegate a self-contained task to a subagent. Returns only its final report.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -105,7 +100,7 @@ impl PortableTool for SpawnAgent {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(ToolExecutionError::refused(format!(
-                "You cannot delegate {}: a subagent can only be given your own tools ({yours}).",
+                "You cannot delegate {}, as a subagent can only be given your own tools ({yours}).",
                 refused.join(", ")
             )));
         }

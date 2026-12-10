@@ -1,33 +1,27 @@
 mod policy;
 mod proxy;
+mod sandbox;
 
 pub(crate) use policy::EgressPolicy;
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    process::{Output, Stdio},
     time::Duration,
 };
 
 use anyhow::{Context, ensure};
-use johnnie::home;
 use rig::tool::{PortableTool, ToolExecutionError};
 
-use super::{SANDBOX_WORKSPACE, TOOL_OUTPUT_LIMIT};
+use super::SANDBOX_WORKSPACE;
 use proxy::Egress;
+use sandbox::Sandbox;
 
-const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-const RUN_BASH_TIMEOUT: Duration = Duration::from_mins(10);
-
-// Hide host sockets under /run, but keep removable media visible.
-const MEDIA_DIR: &str = "/run/media";
+const SANDBOX_TIMEOUT: Duration = Duration::from_mins(10);
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct RunBashArgs {
-    /// The bash command to execute.
+    /// Bash command to execute.
     command: String,
 }
 
@@ -74,13 +68,16 @@ impl RunBash {
         let egress = self.prepare_egress(runtime).await.map_err(|err| {
             ToolExecutionError::other(format!("Cannot set up run_bash proxy: {err:#}"))
         })?;
-        let child = spawn_sandbox(&args.command, &workspace, runtime, egress.as_ref())
-            .map_err(ToolExecutionError::from_error)?;
-        let mut output = wait_for_command(child, egress.as_ref(), RUN_BASH_TIMEOUT).await?;
-        if egress.is_some() {
-            strip_relay_marker(&mut output)?;
-        }
-        Ok(format_command_output(&output))
+        let sandbox = Sandbox::spawn(
+            &args.command,
+            &workspace,
+            runtime,
+            egress.as_ref(),
+            SANDBOX_TIMEOUT,
+        )
+        .await
+        .map_err(ToolExecutionError::from_error)?;
+        sandbox.wait_for_command(egress.as_ref()).await
     }
 }
 
@@ -93,17 +90,17 @@ impl PortableTool for RunBash {
 
     fn description(&self) -> String {
         let network = if self.allowed_hosts.is_empty() {
-            "no network".to_string()
+            "network is disabled".to_string()
         } else {
             format!(
-                "network only through a per-run proxy restricted to {}",
+                "network is restricted to {} via a per-run proxy",
                 self.allowed_hosts
             )
         };
         format!(
-            "Execute a bash command in a sandbox: read-only filesystem except \
-             {SANDBOX_WORKSPACE} (the session's persistent workspace, also $PWD); \
-             $HOME is the user's home; env cleared; {network}; no stdin."
+            "Run a bash command in a sandbox. \
+            `~` is the user's home, while `{SANDBOX_WORKSPACE}` (the current directory) maps to the session's persistent workspace. \
+            Only `{SANDBOX_WORKSPACE}` is writable, the host environment is not inherited, stdin is closed, and {network}."
         )
     }
 
@@ -138,156 +135,9 @@ async fn resolve_runtime(runtime: &Path, workspace: &Path) -> anyhow::Result<Opt
     }
 }
 
-fn format_command_output(output: &Output) -> String {
-    let stdout = String::from_utf8_lossy(&output.stdout)
-        .trim_end()
-        .to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr)
-        .trim_end()
-        .to_string();
-    let content = [stdout, stderr]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let is_empty = content.is_empty();
-
-    let content = if content.chars().count() > TOOL_OUTPUT_LIMIT {
-        let head: String = content.chars().take(TOOL_OUTPUT_LIMIT).collect();
-        format!(
-            "Command output too long. Re-run with `head`/`tail` to see the rest. \
-                The first {TOOL_OUTPUT_LIMIT} characters:\n\n```\n{head}\n```"
-        )
-    } else {
-        format!("```\n{content}\n```")
-    };
-
-    let failure = (!output.status.success()).then(|| output.status.to_string());
-    match failure {
-        None if is_empty => "Command executed successfully.".to_string(),
-        None => content,
-        Some(failure) if is_empty => format!("Command failed, {failure}."),
-        Some(failure) => format!("Command failed, {failure}.\n\n{content}"),
-    }
-}
-
-fn spawn_sandbox(
-    command: &str,
-    workspace: &Path,
-    runtime: Option<&Path>,
-    egress: Option<&Egress>,
-) -> io::Result<tokio::process::Child> {
-    let mut sandbox = tokio::process::Command::new("bwrap");
-    sandbox
-        .args(["--ro-bind", "/", "/"])
-        .arg("--bind")
-        .arg(workspace)
-        .arg(SANDBOX_WORKSPACE)
-        .args(["--dev", "/dev"])
-        .args(["--proc", "/proc"])
-        .args([
-            "--unshare-net",
-            "--unshare-user",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-pid",
-            "--new-session",
-            "--die-with-parent",
-        ])
-        .args(["--tmpfs", "/run"])
-        .arg("--clearenv")
-        .args(["--setenv", "PATH", SANDBOX_PATH])
-        .args(["--setenv", "HOME", &home()?.to_string_lossy()])
-        .args(["--setenv", "TMPDIR", SANDBOX_WORKSPACE])
-        .args(["--chdir", SANDBOX_WORKSPACE]);
-    let media_dir = Path::new(MEDIA_DIR);
-    if media_dir.is_dir() && !runtime.is_some_and(|path| media_dir.starts_with(path)) {
-        sandbox.args(["--ro-bind", MEDIA_DIR, MEDIA_DIR]);
-    }
-    if let Some(runtime) = runtime.filter(|path| runtime_needs_mask(path)) {
-        sandbox
-            .arg("--tmpfs")
-            .arg(runtime)
-            .arg("--remount-ro")
-            .arg(runtime);
-    }
-    if let Some(egress) = egress {
-        sandbox
-            .args(["--dir", EGRESS_DIR, "--ro-bind"])
-            .arg(egress.address())
-            .arg(EGRESS_SOCKET);
-    }
-    sandbox.args(["--remount-ro", "/run", "--", "bash", "-c", "--"]);
-    if egress.is_some() {
-        sandbox
-            .args([RELAY_SCRIPT, "run_bash"])
-            .arg(RELAY_ADDR.ip().to_string())
-            .arg(RELAY_ADDR.port().to_string())
-            .args([EGRESS_SOCKET, PROXY_PROBE_HOST, RELAY_READY])
-            .arg(RUN_BASH_TIMEOUT.as_secs().to_string());
-    }
-    sandbox.arg(command);
-    sandbox
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // killing bwrap tears down the PID namespace and its process tree
-        .kill_on_drop(true)
-        .spawn()
-}
-
-const RELAY_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128);
-const EGRESS_DIR: &str = "/run/egress";
-const EGRESS_SOCKET: &str = "/run/egress/egress.sock";
-const RELAY_SCRIPT: &str = include_str!("run_bash/relay.sh");
-const PROXY_PROBE_HOST: &str = "johnnie-proxy";
-const RELAY_READY: &str = "proxy ready\n";
-
-fn strip_relay_marker(output: &mut Output) -> Result<(), ToolExecutionError> {
-    if !output.stdout.starts_with(RELAY_READY.as_bytes()) {
-        return Err(ToolExecutionError::other(format!(
-            "run_bash proxy did not become ready. {}",
-            format_command_output(output)
-        )));
-    }
-    output.stdout.drain(..RELAY_READY.len());
-    Ok(())
-}
-
-fn runtime_needs_mask(runtime: &Path) -> bool {
-    // /tmp is replaced by the workspace; /run is empty except for media
-    !runtime.starts_with(SANDBOX_WORKSPACE)
-        && (!runtime.starts_with("/run") || runtime.starts_with(MEDIA_DIR))
-}
-
-async fn wait_for_command(
-    child: tokio::process::Child,
-    egress: Option<&Egress>,
-    timeout: Duration,
-) -> Result<Output, ToolExecutionError> {
-    match tokio::time::timeout(timeout, async {
-        let output = child.wait_with_output();
-        match egress {
-            None => output.await,
-            // dropping the proxy future also closes its active connections
-            Some(egress) => tokio::select! {
-                output = output => output,
-                never = egress.serve_connections() => never,
-            },
-        }
-    })
-    .await
-    {
-        Ok(output) => output.map_err(ToolExecutionError::from_error),
-        Err(_) => Err(ToolExecutionError::timeout(format!(
-            "Command killed after a {}s timeout.",
-            timeout.as_secs()
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::sandbox::RELAY_ADDR;
     use super::*;
     use crate::test_utils::TestDir;
     use std::sync::Arc;
@@ -297,19 +147,6 @@ mod tests {
         task::JoinHandle,
         time::timeout,
     };
-
-    #[test]
-    fn runtime_mask_accounts_for_the_sandbox_mounts() {
-        for (runtime, mask) in [
-            ("/home/user/runtime", true),
-            ("/var/tmp/runtime", true),
-            ("/run/media/disk/runtime", true),
-            ("/run/user/1000", false),
-            ("/tmp/runtime", false),
-        ] {
-            assert_eq!(runtime_needs_mask(Path::new(runtime)), mask, "{runtime}");
-        }
-    }
 
     fn policy(rules: &[&str]) -> EgressPolicy {
         rules
@@ -431,7 +268,7 @@ mod tests {
     #[test]
     fn a_sandbox_without_hosts_says_so() {
         let description = run_bash(std::path::Path::new("/unused"), &[]).description();
-        assert!(description.contains("no network"), "{description}");
+        assert!(description.contains("network is disabled"), "{description}");
     }
 
     #[tokio::test]
@@ -636,43 +473,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_relay_startup_failure_does_not_run_the_command() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TestDir::new("relay-dead");
-        let dead_socat = dir.path().join("socat");
-        std::fs::write(
-            &dead_socat,
-            "#!/bin/sh\necho 'relay startup failed' >&2\nexit 1\n",
-        )
-        .expect("the stub socat is written");
-        std::fs::set_permissions(&dead_socat, std::fs::Permissions::from_mode(0o755))
-            .expect("the stub socat stands where the payload will seek it");
-        let output = tokio::process::Command::new("bash")
-            .arg("-c")
-            .args([RELAY_SCRIPT, "run_bash", "127.0.0.1", "0", "/unused"])
-            .args([PROXY_PROBE_HOST, RELAY_READY])
-            .arg(RUN_BASH_TIMEOUT.as_secs().to_string())
-            .arg("echo command-ran; exit 17")
-            .env_clear()
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    dir.path().display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
-            .output()
-            .await
-            .expect("the relay script runs");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(stderr.contains("no readiness response"), "{stderr}");
-        assert!(stderr.contains("relay startup failed"), "{stderr}");
-    }
-
-    #[tokio::test]
     async fn sandbox_run_mount_is_read_only_and_workspace_is_writable() {
         let dir = TestDir::new("readonly-run");
         let tool = run_bash(dir.path(), &[]);
@@ -753,18 +553,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_command_returns_a_timeout() {
-        let dir = TestDir::new("timeout");
-        let workspace = dir.path().join("w");
-        std::fs::create_dir(&workspace).unwrap();
-        let child = spawn_sandbox("sleep 30", &workspace, Some(&runtime(dir.path())), None)
-            .expect("the sandbox runs");
-        let outcome = wait_for_command(child, None, Duration::from_millis(200)).await;
-        let err = outcome.expect_err("a hung command must be timed out");
-        assert!(err.to_string().contains("timeout"), "{err}");
-    }
-
-    #[tokio::test]
     async fn offline_command_starting_with_dash_is_not_parsed_as_bash_flag() {
         let dir = TestDir::new("dash-cmd");
         let output = run_bash(dir.path(), &[])
@@ -778,5 +566,38 @@ mod tests {
             .unwrap();
         assert!(output.starts_with("Command failed,"), "{output}");
         assert!(output.contains("command not found"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_stdout_and_stderr_preserve_chronology_and_utf8() {
+        let dir = TestDir::new("concurrent-streams");
+        let runtime = runtime(dir.path());
+        let ordered = run_bash(dir.path(), &[])
+            .run(
+                &runtime,
+                RunBashArgs {
+                    command: "echo first >&2; sleep 0.05; echo second; sleep 0.05; echo third >&2"
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ordered, "```\nfirst\nsecond\nthird\n```");
+
+        let utf8 = run_bash(dir.path(), &[])
+            .run(
+                &runtime,
+                RunBashArgs {
+                    command: "printf -v s '%6000s' ''; \
+                              printf '%s' \"${s// /я}\" & \
+                              printf 'STDERR_LINE\\n%.0s' {1..20} >&2 & \
+                              wait"
+                        .into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!utf8.contains('\u{FFFD}'), "{utf8}");
+        assert!(utf8.contains("STDERR_LINE"), "{utf8}");
     }
 }

@@ -5,15 +5,15 @@ use std::{
 
 use rig::tool::{PortableTool, ToolExecutionError, ToolOutput};
 
-use super::{MAX_CONTENT_BYTES, SANDBOX_WORKSPACE, carried_image_types, media_output, paginate};
+use super::{MAX_CONTENT_BYTES, Pagination, SANDBOX_WORKSPACE, carried_image_types, media_output};
 use johnnie::home;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct ReadFileArgs {
-    /// Path of the file to read.
+    /// Path to the file to read.
     path: String,
-    /// Character offset to start reading from (default is 0).
-    start_index: Option<usize>,
+    #[serde(flatten)]
+    pagination: Pagination,
 }
 
 pub struct ReadFile {
@@ -52,10 +52,8 @@ impl PortableTool for ReadFile {
 
     fn description(&self) -> String {
         format!(
-            "Read the contents of a file. \
-            `~` points at the user's home, `{SANDBOX_WORKSPACE}` and relative \
-            paths at the session's persistent workspace. \
-            Supports text files and images ({}).",
+            "Read the contents of a file. Returns text or images ({}). \
+            `~` is the user's home, while `{SANDBOX_WORKSPACE}` and relative paths map to the session's persistent workspace.",
             carried_image_types()
         )
     }
@@ -112,7 +110,7 @@ impl PortableTool for ReadFile {
             return Ok(media);
         }
         Ok(ToolOutput::text(match String::from_utf8(bytes) {
-            Ok(content) => paginate(&content, args.start_index),
+            Ok(content) => args.pagination.paginate(&content),
             Err(_) => "This undecodable binary file cannot be shown.".to_string(),
         }))
     }
@@ -120,9 +118,11 @@ impl PortableTool for ReadFile {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use super::{ReadFile, ReadFileArgs};
     use crate::test_utils::{MP4_STUB, PNG_1PX, TestDir};
-    use crate::tools::{MAX_CONTENT_BYTES, SANDBOX_WORKSPACE, TOOL_OUTPUT_LIMIT};
+    use crate::tools::{MAX_CONTENT_BYTES, Pagination, SANDBOX_WORKSPACE};
     use johnnie::home;
     use rig::{
         message::{DocumentSourceKind, ImageMediaType, ToolResultContent},
@@ -141,7 +141,7 @@ mod tests {
     fn args(path: &str) -> ReadFileArgs {
         ReadFileArgs {
             path: path.to_string(),
-            start_index: None,
+            pagination: Default::default(),
         }
     }
 
@@ -177,16 +177,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_long_text_file_pages_through_paginate() {
-        let (_dir, tool, path) = fixture("long.txt", "a".repeat(TOOL_OUTPUT_LIMIT + 10).as_bytes());
+    async fn text_files_are_paged_by_chars() {
+        let (_dir, tool, path) = fixture("paged.txt", b"abcdef");
 
-        let text = read(&tool, &path).await;
-        assert!(
-            text.as_text()
-                .unwrap()
-                .starts_with("Content too long. Pass `start_index="),
-            "{}",
-            &text.as_text().unwrap()[..60]
+        let page = tool
+            .call(ReadFileArgs {
+                path,
+                pagination: Pagination {
+                    start: NonZeroUsize::new(2),
+                    limit: NonZeroUsize::new(3),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            page.as_text(),
+            Some("Showing characters 2-4 of 6. Pass `start=5` to continue:\n\nbcd")
         );
     }
 

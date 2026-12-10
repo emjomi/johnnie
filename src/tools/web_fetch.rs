@@ -9,8 +9,8 @@ use reqwest::header::{CONTENT_TYPE, USER_AGENT};
 use rig::tool::{PortableTool, ToolExecutionError, ToolOutput};
 
 use super::{
-    COMMON_USER_AGENT, MAX_CONTENT_BYTES, WEB_CLIENT, carried_image_types, media_output, paginate,
-    web_error, web_status_error,
+    COMMON_USER_AGENT, MAX_CONTENT_BYTES, Pagination, WEB_CLIENT, carried_image_types,
+    media_output, web_error, web_status_error,
 };
 
 const WEB_FETCH_TTL: Duration = Duration::from_mins(10);
@@ -31,10 +31,10 @@ impl CachedPage {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebFetchArgs {
-    /// The webpage URL to fetch content from.
+    /// URL to fetch.
     url: String,
-    /// Character offset to start reading from (default is 0).
-    start_index: Option<usize>,
+    #[serde(flatten)]
+    pagination: Pagination,
 }
 
 pub struct WebFetch;
@@ -92,8 +92,7 @@ impl PortableTool for WebFetch {
 
     fn description(&self) -> String {
         format!(
-            "Fetch content from a web page. \
-            Supports text-based web pages and images ({}).",
+            "Fetch content from a URL. Returns text or images ({}).",
             carried_image_types()
         )
     }
@@ -105,7 +104,7 @@ impl PortableTool for WebFetch {
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         if let Some(content) = cached_page(&args.url) {
-            return Ok(ToolOutput::text(paginate(&content, args.start_index)));
+            return Ok(ToolOutput::text(args.pagination.paginate(&content)));
         }
 
         let mut response = match WEB_CLIENT
@@ -164,7 +163,7 @@ impl PortableTool for WebFetch {
             ));
         };
         let content = convert_page(&content_type, text);
-        let page = paginate(&content, args.start_index);
+        let page = args.pagination.paginate(&content);
         cache_page(&args.url, content);
         Ok(ToolOutput::text(page))
     }
@@ -172,10 +171,14 @@ impl PortableTool for WebFetch {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::time::{Duration, Instant};
 
+    use rig::tool::PortableTool;
+
     use super::{
-        CachedPage, WEB_FETCH_CACHE, WEB_FETCH_TTL, cache_page, cached_page, convert_page,
+        CachedPage, Pagination, WEB_FETCH_CACHE, WEB_FETCH_TTL, WebFetch, WebFetchArgs, cache_page,
+        cached_page, convert_page,
     };
 
     #[test]
@@ -258,5 +261,24 @@ mod tests {
 
         let read_at = WEB_FETCH_CACHE.lock().unwrap()["http://read"].last_seen;
         assert!(read_at > fetched_at, "the read did not re-arm the TTL");
+    }
+
+    #[tokio::test]
+    async fn cached_pages_are_paged_by_chars() {
+        cache_page("http://paged", "abcdef".into());
+        let page = WebFetch
+            .call(WebFetchArgs {
+                url: "http://paged".into(),
+                pagination: Pagination {
+                    start: NonZeroUsize::new(2),
+                    limit: NonZeroUsize::new(3),
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            page.as_text(),
+            Some("Showing characters 2-4 of 6. Pass `start=5` to continue:\n\nbcd")
+        );
     }
 }

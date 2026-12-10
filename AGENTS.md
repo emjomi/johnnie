@@ -146,15 +146,16 @@ the parent's dir, one level deeper).
   only becomes a model-visible image when it is one of the four types the
   endpoint renders — the image types rig knows beyond them, SVG and HEIC/HEIF,
   would fail the completion as data URLs, so they are named in their note like
-  any other media), the one `paginate` page format, and `MAX_CONTENT_BYTES` —
+  any other media), the one `Pagination::paginate` page format, and `MAX_CONTENT_BYTES` —
   the size both readers refuse whole, by size alone, before reading or
   downloading it; both tools' descriptions spell their image list from
   `CARRIED_IMAGE_TYPES`, so what the model reads can never drift from what the
   sniffer carries.
 - `src/tools/*.rs` — one `rig::tool::PortableTool` unit struct (or a struct
   holding its session facts) per file; `Args` field doc comments are the JSON
-  schema descriptions the model sees. `run_bash` keeps its egress policy,
-  Hyper proxy and embedded `relay.sh` under `src/tools/run_bash/`.
+  schema descriptions the model sees. `src/tools/run_bash/` holds the egress
+  policy, Hyper proxy, and `sandbox.rs`, which owns the `bwrap` process,
+  relay readiness, and output capture.
 - `src/bin/johnnie-cli.rs` — the client — a task copies stdin lines to the
   socket while `main` renders server events (ANSI, respects `NO_COLOR`). Exits
   0 on stdin EOF, 1 with "connection closed" when the daemon dies.
@@ -169,8 +170,8 @@ the parent's dir, one level deeper).
   `web_fetch` shares: a sniffed image the endpoint renders (JPEG, PNG, GIF,
   WebP) comes back as an image part the model sees (whole, never resized or
   cut), any other sniffed media and undecodable binary as an `Ok` note
-  naming its type, text as `TOOL_OUTPUT_LIMIT` character pages through the
-  shared `paginate`, and a file over `MAX_CONTENT_BYTES` refused by its
+  naming its type, text as `TOOL_OUTPUT_LIMIT` character pages (capped by an
+  optional `limit`) through the shared `Pagination::paginate`, and a file over `MAX_CONTENT_BYTES` refused by its
   metadata alone — never read — as an `Ok` note naming its byte size.
 - `run_bash` — bash via `bwrap` — whole filesystem read-only, the session's
   `workspace/` (the sandbox's `/tmp` and cwd, shared with its subagents) the
@@ -182,16 +183,20 @@ the parent's dir, one level deeper).
   run before it starts. With non-empty `allowed_hosts`, each run binds
   `johnnie/<run-uuid>.sock` under the canonical runtime dir (at most 57 bytes
   for the runtime path on Linux, unlinked on drop); `relay.sh` starts `socat`,
-  probes readiness, and exports proxy env vars before exec'ing the command.
+  confirms receipt of the full readiness response from `socat`, signals
+  readiness on a separate pipe, and execs the command with proxy env vars and
+  stdin closed.
   The Hyper HTTP/1.1 proxy checks each request's target (including on reused
   connections), races allowed DNS answers under a shared connect timeout,
   opens a fresh upstream connection per plain HTTP request, and pumps HTTPS
   over opaque `CONNECT` tunnels. An invalid `Connection` header yields 400
   for a client request or 502 for an upstream response. After a client closes
   its write side, the relay can still deliver the reply until the command timeout. Proxy setup
-  failures error without running the command; a timeout kills the whole
-  process tree and fails as `timeout`; a command's own failed exit stays an
-  `Ok` result — the tool ran, the command did not.
+  failures error without running the command; streaming stdout and stderr keep
+  the exact trailing characters (including trailing whitespace) within
+  `TOOL_OUTPUT_LIMIT` characters, a timeout kills the
+  whole process tree and fails as `timeout` with any captured tail; a command's
+  own failed exit stays an `Ok` result — the tool ran, the command did not.
 - `spawn_agent` — a full subagent session one generation down, over `Oneshot`,
   sharing the parent's dir; its final report is the tool result. Refused for
   an empty prompt, at depth ≥ `MAX_SUBAGENT_DEPTH`, or for a tool outside the
@@ -211,7 +216,7 @@ the parent's dir, one level deeper).
   cap, both as an `Ok` note. A text page is converted once by `convert_page`,
   its claimed content type naming the reading (plain as is, json pretty-printed,
   html to markdown), and the copy is cached process-wide; a read re-arms the
-  TTL, so paging with `start_index` never re-fetches; images, over-cap bodies
+  TTL, so paging with `start`/`limit` never re-fetches; images, over-cap bodies
   and failures are never cached.
 - `web_search` — the DuckDuckGo HTML endpoint; a numbered list of the real
   findings only: a `.links_main` is a result only with a non-empty title and

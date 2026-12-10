@@ -11,7 +11,7 @@ const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct WebSearchArgs {
-    /// The search query string. DuckDuckGo search operators (e.g. `site:`) are supported.
+    /// Search query. DuckDuckGo operators like `site:` are supported.
     query: String,
 }
 
@@ -73,7 +73,7 @@ impl PortableTool for WebSearch {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Search the web via DuckDuckGo and return a list of results with titles, URLs, and snippets.".to_string()
+        "Search the web via DuckDuckGo.".to_string()
     }
 
     fn parameters(&self) -> serde_json::Value {
