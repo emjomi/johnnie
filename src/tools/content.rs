@@ -59,6 +59,42 @@ pub enum Content {
     Unsupported(String),
 }
 
+fn has_disallowed_control(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | 0x1b))
+}
+
+fn decode_text(mut bytes: Vec<u8>) -> Option<String> {
+    let (encoding, offset) = match encoding_rs::Encoding::for_bom(&bytes) {
+        // A bare UTF-16 BOM without payload (e.g. [0xff, 0xfe]) is treated as binary.
+        Some((enc, bom_len)) if bom_len == bytes.len() && enc != encoding_rs::UTF_8 => {
+            return None;
+        }
+        Some((enc, bom_len)) => (enc, bom_len),
+        None => {
+            bytes = match String::from_utf8(bytes) {
+                Ok(text) => return (!text.as_bytes().contains(&0)).then_some(text),
+                Err(err) => err.into_bytes(),
+            };
+            if has_disallowed_control(&bytes) {
+                return None;
+            }
+            let mut detector = chardetng::EncodingDetector::new();
+            detector.feed(&bytes, true);
+            (detector.guess(None, false), 0)
+        }
+    };
+
+    let text = encoding.decode_without_bom_handling_and_without_replacement(&bytes[offset..])?;
+    let is_binary = if encoding == encoding_rs::UTF_8 {
+        text.as_bytes().contains(&0)
+    } else {
+        has_disallowed_control(text.as_bytes())
+    };
+    (!is_binary).then(|| text.into_owned())
+}
+
 impl Content {
     // the one parser both readers run — magic-byte media sniffing outranks any
     // UTF-8 guess
@@ -100,11 +136,12 @@ impl Content {
             };
         }
 
-        match String::from_utf8(bytes) {
-            Ok(text) => Self::Text(text),
-            Err(_) => {
+        match tokio::task::spawn_blocking(move || decode_text(bytes)).await {
+            Ok(Some(text)) => Self::Text(text),
+            Ok(None) => {
                 Self::Unsupported("This undecodable binary file cannot be shown.".to_string())
             }
+            Err(_) => Self::Unsupported("Failed to decode the text file.".to_string()),
         }
     }
 }
@@ -395,6 +432,63 @@ startxref\n109\n%%EOF\n"
             invalid_utf8.as_text(),
             Some("This undecodable binary file cannot be shown.")
         );
+    }
+
+    #[tokio::test]
+    async fn content_parse_decodes_legacy_encodings() {
+        let content_kind = |content: &Content| match content {
+            Content::Text(text) => format!("Text({text:?})"),
+            Content::Unsupported(msg) => format!("Unsupported({msg:?})"),
+            Content::Image { media_type, .. } => format!("Image({media_type:?})"),
+            Content::Pdf(_) => "Pdf(..)".to_string(),
+        };
+
+        let valid_cases: &[(&[u8], &str)] = &[
+            // Full sentence so chardetng can distinguish Windows-1251 from other Cyrillic encodings
+            (
+                b"\xcf\xf0\xe8\xe2\xe5\xf2, \xec\xe8\xf0! \xdd\xf2\xee \xf2\xe5\xea\xf1\xf2 \xe2 Windows-1251.",
+                "Привет, мир! Это текст в Windows-1251.",
+            ),
+            (&[0xff, 0xfe, b'h', 0x00, b'i', 0x00], "hi"),
+            (&[0xfe, 0xff, 0x00, b'h', 0x00, b'i'], "hi"),
+            (&[0xef, 0xbb, 0xbf], ""),
+            (&[0xef, 0xbb, 0xbf, b'h', b'i'], "hi"),
+            (b"a\x07b\x08c\x0bd", "a\x07b\x08c\x0bd"),
+            (&[0xef, 0xbb, 0xbf, b'a', 0x07, b'b', 0x08, b'c', 0x0b], "a\x07b\x08c\x0b"),
+        ];
+        for &(bytes, expected) in valid_cases {
+            let parsed = Content::parse(bytes.to_vec()).await;
+            let Content::Text(text) = parsed else {
+                panic!(
+                    "input {bytes:?}: expected Text({expected:?}), got {}",
+                    content_kind(&parsed)
+                );
+            };
+            assert_eq!(text, expected, "input {bytes:?}");
+        }
+
+        let binary_cases: &[&[u8]] = &[
+            &[0xff, 0xfe, b'a'],
+            &[0xfe, 0xff, b'a'],
+            &[0xef, 0xbb, 0xbf, 0x00],
+            &[0xff, 0xfe, 0x00, 0x00],
+            &[0xff, 0xfe, 0x01, 0x00, 0x02, 0x00],
+            &[0x80, 0x00, 0x81, 0x82],
+            b"abc\0def",
+        ];
+        for &bytes in binary_cases {
+            let parsed = Content::parse(bytes.to_vec()).await;
+            let Content::Unsupported(msg) = parsed else {
+                panic!(
+                    "input {bytes:?}: expected Unsupported(..), got {}",
+                    content_kind(&parsed)
+                );
+            };
+            assert_eq!(
+                msg, "This undecodable binary file cannot be shown.",
+                "input {bytes:?}"
+            );
+        }
     }
 
     fn doc(chars: usize) -> String {
