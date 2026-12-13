@@ -24,19 +24,16 @@ const HTTP_MAX_RETRIES: u32 = 3;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if let Err(err) = dotenv::dotenv()
-        && !err.not_found()
-    {
-        return Err(err.into());
-    }
-
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                 .with_ansi(false),
         )
-        .with(tracing_subscriber::EnvFilter::from_default_env())
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,johnnie=info")),
+        )
         .init();
 
     let config = Config::load()?;

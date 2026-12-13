@@ -1,4 +1,2 @@
 target/
-supervise/
-*.log
 .env

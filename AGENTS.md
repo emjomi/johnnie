@@ -49,10 +49,10 @@ requires native IPv6 answers to be in `2000::/3`. IPv4-mapped answers use the
 IPv4 filter.
 
 `enabled` is required of every channel; a disabled one is never started, and
-with both off the daemon just runs its jobs. `.env` (gitignored, loaded via
-`dotenv`) keeps only `RUST_LOG`, `HTTP(S)_PROXY` and `NO_PROXY`, whose value
-must contain `127.0.0.1,localhost` so a completion to the local endpoint does
-not leave through the external proxy.
+with both off the daemon just runs its jobs. `RUST_LOG` defaults to
+`warn,johnnie=info` when unset; if `HTTP(S)_PROXY` is set in the environment,
+`NO_PROXY` must contain `127.0.0.1,localhost` so a completion to the local
+endpoint does not leave through the external proxy.
 
 Paths — the socket at `$XDG_RUNTIME_DIR/johnnie.sock` (`/run/user/<uid>`, the
 uid taken from `$HOME`'s owner) and sessions under
@@ -233,18 +233,8 @@ the parent's dir, one level deeper).
 
 - Rust 2024, `tokio` async, `anyhow::Result` for errors.
 - Non-fatal channel errors are logged with `tracing::warn!` and the loop
-  continues; fatal ones propagate with `?`. The daemon logs plain (no ANSI)
-  stderr via `tracing` for `svlogd`; `johnnie-cli` prints its errors with
-  `eprintln!`.
+  continues; fatal ones propagate with `?`. The daemon writes `tracing` logs
+  without ANSI to stdout; `johnnie-cli` prints its errors with `eprintln!`.
 - Telegram request URLs carry the bot token, so their reqwest errors go
   through `without_url()` before they can reach the log.
 - Commit messages are imperative and concise ("Add run_bash tool").
-
-## Deployment
-
-- `deploy.sh` — release build, (re)points `~/.service/johnnie` at the repo
-  root (it is itself the service dir), links `johnnie-cli` into
-  `~/.local/bin`, and restarts the service via `sv`.
-- `run` — the daemon's runit run script, in the repo root; appends its output
-  to `johnnie.log` beside it (gitignored, like the `supervise/` dir runit
-  creates).
