@@ -7,7 +7,6 @@ pub(crate) use policy::EgressPolicy;
 use std::{
     io,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use anyhow::{Context, ensure};
@@ -15,9 +14,7 @@ use rig::tool::{PortableTool, ToolExecutionError};
 
 use super::SANDBOX_WORKSPACE;
 use proxy::Egress;
-use sandbox::Sandbox;
-
-const SANDBOX_TIMEOUT: Duration = Duration::from_mins(10);
+use sandbox::{SANDBOX_TIMEOUT, Sandbox};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct RunBashArgs {
@@ -68,15 +65,9 @@ impl RunBash {
         let egress = self.prepare_egress(runtime).await.map_err(|err| {
             ToolExecutionError::other(format!("Cannot set up run_bash proxy: {err:#}"))
         })?;
-        let sandbox = Sandbox::spawn(
-            &args.command,
-            &workspace,
-            runtime,
-            egress.as_ref(),
-            SANDBOX_TIMEOUT,
-        )
-        .await
-        .map_err(ToolExecutionError::from_error)?;
+        let sandbox = Sandbox::spawn(&args.command, &workspace, runtime, egress.as_ref())
+            .await
+            .map_err(ToolExecutionError::from_error)?;
         sandbox.wait_for_command(egress.as_ref()).await
     }
 }
@@ -93,14 +84,15 @@ impl PortableTool for RunBash {
             "network is disabled".to_string()
         } else {
             format!(
-                "network is restricted to {} via a per-run proxy",
+                "network is restricted to {} via a per-run proxy (ports 80/443 unless specified)",
                 self.allowed_hosts
             )
         };
         format!(
             "Run a bash command in a sandbox. \
             `~` is the user's home, while `{SANDBOX_WORKSPACE}` (the current directory) maps to the session's persistent workspace. \
-            Only `{SANDBOX_WORKSPACE}` is writable, the host environment is not inherited, stdin is closed, and {network}."
+            Only `{SANDBOX_WORKSPACE}` is writable, the host environment is not inherited, stdin is closed, timeout is {}s, and {network}.",
+            SANDBOX_TIMEOUT.as_secs()
         )
     }
 
@@ -140,8 +132,13 @@ mod tests {
     use super::sandbox::RELAY_ADDR;
     use super::*;
     use crate::test_utils::TestDir;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         task::JoinHandle,

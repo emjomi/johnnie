@@ -68,6 +68,24 @@ pub const MP4_STUB: &[u8] = b"\0\0\0\x18ftypisom";
 // endpoint cannot render
 pub const HEIF_STUB: &[u8] = b"\0\0\0\x10ftypheic\0\0\0\0";
 
+// a minimal valid 2-page PDF with empty pages (pure ASCII, zero external fonts)
+pub const PDF_2PAGES: &[u8] = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj\n\
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj\n\
+xref\n\
+0 5\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000123 00000 n \n\
+0000000194 00000 n \n\
+trailer << /Size 5 /Root 1 0 R >>\n\
+startxref\n\
+265\n\
+%%EOF\n";
+
 // an agent with the production hook pair over mock models — `calls` scripts
 // the agent's model, `summaries` the compactor's
 pub struct TestAgent {

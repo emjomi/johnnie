@@ -140,17 +140,17 @@ the parent's dir, one level deeper).
   session's `SessionFacts` (id, dir, model, context size, depth, toolset,
   allowed_hosts) into the tools that need one, and the shared `WEB_CLIENT`'s
   timeouts keep a hung
-  web request from ever holding a session task or the jobs scheduler; it also
-  hosts the media sniffing `read_file` and `web_fetch` share — `media_output`
-  on `infer`'s magic-byte matchers (what it types as text stays text, an image
-  only becomes a model-visible image when it is one of the four types the
-  endpoint renders — the image types rig knows beyond them, SVG and HEIC/HEIF,
-  would fail the completion as data URLs, so they are named in their note like
-  any other media), the one `Pagination::paginate` page format, and `MAX_CONTENT_BYTES` —
-  the size both readers refuse whole, by size alone, before reading or
-  downloading it; both tools' descriptions spell their image list from
-  `CARRIED_IMAGE_TYPES`, so what the model reads can never drift from what the
-  sniffer carries.
+  web request from ever holding a session task or the jobs scheduler.
+- `src/tools/content.rs` — the content parsing and pagination `read_file` and
+  `web_fetch` share — `Content::parse` on `infer`'s magic-byte matchers (what it
+  types as text stays text, an image only becomes a model-visible image when it
+  is one of the four types the endpoint renders — the image types rig knows
+  beyond them, SVG and HEIC/HEIF, would fail the completion as data URLs, so
+  they are named in their note like any other media), `Pagination::paginate`,
+  and `MAX_CONTENT_BYTES` — the size both readers refuse whole, by size alone,
+  before reading or downloading it; both tools' descriptions spell their image
+  list from `CARRIED_IMAGE_TYPES`, so what the model reads can never drift from
+  what the sniffer carries.
 - `src/tools/*.rs` — one `rig::tool::PortableTool` unit struct (or a struct
   holding its session facts) per file; `Args` field doc comments are the JSON
   schema descriptions the model sees. `src/tools/run_bash/` holds the egress
@@ -165,13 +165,16 @@ the parent's dir, one level deeper).
 - `read_file` — reads a regular file at any path the daemon can (`~` is the
   user's home, `/tmp` and relative paths the session's `workspace/` — the
   `SANDBOX_WORKSPACE` view `run_bash`'s sandbox binds); a directory, device
-  or pipe is refused as `invalid_args`, a missing path as `not_found`. Media
-  is sniffed from the file's bytes, never its name, by the `media_output`
+  or pipe is refused as `invalid_args`, a missing path as `not_found`. Content
+  is parsed from the file's bytes, never its name, by the `Content::parse`
   `web_fetch` shares: a sniffed image the endpoint renders (JPEG, PNG, GIF,
   WebP) comes back as an image part the model sees (whole, never resized or
-  cut), any other sniffed media and undecodable binary as an `Ok` note
-  naming its type, text as `TOOL_OUTPUT_LIMIT` character pages (capped by an
-  optional `limit`) through the shared `Pagination::paginate`, and a file over `MAX_CONTENT_BYTES` refused by its
+  cut, unless its base64 size exceeds `TOOL_IMAGE_LIMIT`), a PDF is parsed
+  with `hayro` and paged by pages (as many PNG pages as fit in `TOOL_IMAGE_LIMIT`,
+  warning when even the first page exceeds it), any other sniffed media and
+  undecodable binary as an `Ok` note naming its type, text as `TOOL_TEXT_LIMIT`
+  character pages (capped by an optional `limit`) through the shared
+  `Pagination::paginate`, and a file over `MAX_CONTENT_BYTES` refused by its
   metadata alone — never read — as an `Ok` note naming its byte size.
 - `run_bash` — bash via `bwrap` — whole filesystem read-only, the session's
   `workspace/` (the sandbox's `/tmp` and cwd, shared with its subagents) the
@@ -194,7 +197,7 @@ the parent's dir, one level deeper).
   its write side, the relay can still deliver the reply until the command timeout. Proxy setup
   failures error without running the command; streaming stdout and stderr keep
   the exact trailing characters (including trailing whitespace) within
-  `TOOL_OUTPUT_LIMIT` characters, a timeout kills the
+  `TOOL_TEXT_LIMIT` characters, a timeout kills the
   whole process tree and fails as `timeout` with any captured tail; a command's
   own failed exit stays an `Ok` result — the tool ran, the command did not.
 - `spawn_agent` — a full subagent session one generation down, over `Oneshot`,
@@ -213,11 +216,12 @@ the parent's dir, one level deeper).
   401/403, `provider` 5xx, else `other`).
   A body over `MAX_CONTENT_BYTES` never fills RAM either: a declared length is
   refused before downloading, a chunked one is dropped as it streams past the
-  cap, both as an `Ok` note. A text page is converted once by `convert_page`,
-  its claimed content type naming the reading (plain as is, json pretty-printed,
-  html to markdown), and the copy is cached process-wide; a read re-arms the
-  TTL, so paging with `start`/`limit` never re-fetches; images, over-cap bodies
-  and failures are never cached.
+  cap, both as an `Ok` note. A fetched body is parsed via `Content::parse` (text
+  is converted once by `convert_page`, its claimed content type naming the
+  reading: plain as is, json pretty-printed, html to markdown), and the
+  `Arc<Content>` is cached process-wide; a read re-arms the TTL, so paging with
+  `start`/`limit` never re-fetches; over-cap bodies and failures are never
+  cached.
 - `web_search` — the DuckDuckGo HTML endpoint; a numbered list of the real
   findings only: a `.links_main` is a result only with a non-empty title and
   an openable `http(s)` link, so ad slots and related-search blocks sharing

@@ -1,7 +1,7 @@
 use dom_query::Document;
 use reqwest::{
     StatusCode,
-    header::{ACCEPT, ACCEPT_LANGUAGE, ORIGIN, REFERER, USER_AGENT},
+    header::{ACCEPT, ORIGIN, REFERER, USER_AGENT},
 };
 use rig::tool::{PortableTool, ToolExecutionError};
 
@@ -90,7 +90,6 @@ impl PortableTool for WebSearch {
                 ACCEPT,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
-            .header(ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
             .header(REFERER, "https://html.duckduckgo.com/")
             .header(ORIGIN, "https://html.duckduckgo.com")
             .send()

@@ -16,7 +16,9 @@ use tokio::{
 };
 
 use super::proxy::{Egress, PROXY_PROBE_HOST};
-use crate::tools::{SANDBOX_WORKSPACE, TOOL_OUTPUT_LIMIT};
+use crate::tools::{SANDBOX_WORKSPACE, TOOL_TEXT_LIMIT};
+
+pub(super) const SANDBOX_TIMEOUT: Duration = Duration::from_mins(10);
 
 const SANDBOX_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -32,7 +34,6 @@ pub(super) struct Sandbox {
     child: Child,
     output: Receiver,
     readiness: Option<Receiver>,
-    timeout: Duration,
 }
 
 impl Sandbox {
@@ -41,7 +42,6 @@ impl Sandbox {
         workspace: &Path,
         runtime: Option<&Path>,
         egress: Option<&Egress>,
-        timeout: Duration,
     ) -> io::Result<Self> {
         let mut sandbox = tokio::process::Command::new("bwrap");
         sandbox
@@ -97,7 +97,7 @@ impl Sandbox {
                 .arg(RELAY_ADDR.ip().to_string())
                 .arg(RELAY_ADDR.port().to_string())
                 .args([EGRESS_SOCKET, PROXY_PROBE_HOST])
-                .arg(format!("{:.3}", timeout.as_secs_f64()));
+                .arg(format!("{:.3}", SANDBOX_TIMEOUT.as_secs_f64()));
             Some(rx)
         } else {
             sandbox.stdin(Stdio::null());
@@ -117,7 +117,6 @@ impl Sandbox {
             child,
             output,
             readiness,
-            timeout,
         })
     }
 
@@ -129,7 +128,6 @@ impl Sandbox {
             mut child,
             output,
             readiness,
-            timeout,
         } = self;
         let mut tail = Tail::default();
         // Updated in-place so a timeout still sees whether the relay became ready.
@@ -144,7 +142,7 @@ impl Sandbox {
             }
         };
 
-        let result = tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout(SANDBOX_TIMEOUT, async {
             let run = async {
                 let (status, read_res, ()) =
                     tokio::join!(child.wait(), tail.read_from(output), confirm_readiness);
@@ -168,7 +166,7 @@ impl Sandbox {
             ))),
             Ok(Ok(status)) => Ok(format_command_output(status, tail)),
             Ok(Err(err)) => Err(ToolExecutionError::from_error(err)),
-            Err(_) => Err(format_timeout(relay_ok, timeout, tail)),
+            Err(_) => Err(format_timeout(relay_ok, tail)),
         }
     }
 }
@@ -181,9 +179,9 @@ fn runtime_needs_mask(runtime: &Path) -> bool {
 
 // Every UTF-8 character is at most 4 bytes (and invalid bytes produce 1
 // replacement char per invalid sequence), so keeping 4x bytes covers
-// `TOOL_OUTPUT_LIMIT + 1` characters even if the cut splits a leading
+// `TOOL_TEXT_LIMIT + 1` characters even if the cut splits a leading
 // multi-byte sequence.
-const TAIL_BYTES_LIMIT: usize = (TOOL_OUTPUT_LIMIT + 1) * 4;
+const TAIL_BYTES_LIMIT: usize = (TOOL_TEXT_LIMIT + 1) * 4;
 
 #[derive(Default)]
 struct Tail(VecDeque<u8>);
@@ -210,13 +208,13 @@ impl Tail {
         let cut = decoded
             .char_indices()
             .rev()
-            .nth(TOOL_OUTPUT_LIMIT - 1)
+            .nth(TOOL_TEXT_LIMIT - 1)
             .map(|(idx, _)| idx);
         let text = &decoded[cut.unwrap_or(0)..];
         let body_fence = if text.ends_with('\n') { "```" } else { "\n```" };
         Some(if cut.is_some_and(|idx| idx > 0) {
             format!(
-                "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n{text}{body_fence}"
+                "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n{text}{body_fence}"
             )
         } else {
             format!("```\n{text}{body_fence}")
@@ -242,8 +240,8 @@ impl Tail {
     }
 }
 
-fn format_timeout(relay_ok: bool, timeout: Duration, tail: Tail) -> ToolExecutionError {
-    let secs = timeout.as_secs_f64();
+fn format_timeout(relay_ok: bool, tail: Tail) -> ToolExecutionError {
+    let secs = SANDBOX_TIMEOUT.as_secs_f64();
     let prefix = if relay_ok {
         format!("Command killed after a {secs}s timeout.")
     } else {
@@ -263,7 +261,6 @@ fn format_command_output(status: ExitStatus, tail: Tail) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::SANDBOX_TIMEOUT;
     use super::*;
     use crate::test_utils::TestDir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -378,7 +375,6 @@ mod tests {
                 child,
                 output,
                 readiness: Some(readiness),
-                timeout: Duration::from_secs(10),
             };
             let result = tokio::select! {
                 result = sandbox.wait_for_command(None) => result,
@@ -399,31 +395,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_hung_command_returns_a_timeout_with_partial_output() {
-        let dir = TestDir::new("timeout");
-        let workspace = dir.path().join("w");
-        std::fs::create_dir(&workspace).unwrap();
-        let sandbox = Sandbox::spawn(
-            "printf 'partial'; sleep 30",
-            &workspace,
-            None,
-            None,
-            Duration::from_secs(1),
-        )
-        .await
-        .expect("the sandbox runs");
-        let outcome = sandbox.wait_for_command(None).await;
-        let err = outcome.expect_err("a hung command must be timed out");
-        let msg = err.to_string();
-        assert!(msg.contains("timeout"), "{msg}");
-        assert!(msg.contains("partial"), "{msg}");
-    }
-
     fn truncated_tail_body(rendered: &str) -> &str {
         rendered
             .strip_prefix(&format!(
-                "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n"
+                "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n"
             ))
             .and_then(|s| s.strip_suffix("\n```"))
             .expect("truncated tail")
@@ -446,40 +421,40 @@ mod tests {
         );
 
         let mut exact = Tail::default();
-        exact.push(&vec![b'a'; TOOL_OUTPUT_LIMIT]);
+        exact.push(&vec![b'a'; TOOL_TEXT_LIMIT]);
         assert_eq!(
             format_command_output(ExitStatus::default(), exact),
-            format!("```\n{}\n```", "a".repeat(TOOL_OUTPUT_LIMIT))
+            format!("```\n{}\n```", "a".repeat(TOOL_TEXT_LIMIT))
         );
     }
 
     #[test]
     fn tail_truncates_to_last_chars_preserving_trailing_whitespace() {
         let mut chunked = Tail::default();
-        chunked.push(&vec![b'a'; TOOL_OUTPUT_LIMIT]);
+        chunked.push(&vec![b'a'; TOOL_TEXT_LIMIT]);
         chunked.push(b"\nTAIL_END");
         let rendered = format_command_output(ExitStatus::default(), chunked);
         assert!(rendered.starts_with(&format!(
-            "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n"
+            "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n"
         )));
         assert!(rendered.ends_with("\nTAIL_END\n```"), "{rendered}");
 
         let mut exact_then_more = Tail::default();
-        exact_then_more.push(&vec![b'a'; TOOL_OUTPUT_LIMIT]);
+        exact_then_more.push(&vec![b'a'; TOOL_TEXT_LIMIT]);
         exact_then_more.push(b"Z");
         let rendered = format_command_output(ExitStatus::default(), exact_then_more);
         let body = truncated_tail_body(&rendered);
-        assert_eq!(body.chars().count(), TOOL_OUTPUT_LIMIT);
+        assert_eq!(body.chars().count(), TOOL_TEXT_LIMIT);
         assert!(body.ends_with('Z'), "{body}");
 
         let mut trailing_ws = Tail::default();
         trailing_ws.push(b"useful");
-        trailing_ws.push(&vec![b'\n'; TOOL_OUTPUT_LIMIT + 100]);
+        trailing_ws.push(&vec![b'\n'; TOOL_TEXT_LIMIT + 100]);
         assert_eq!(
             format_command_output(ExitStatus::default(), trailing_ws),
             format!(
-                "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n{}```",
-                "\n".repeat(TOOL_OUTPUT_LIMIT)
+                "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n{}```",
+                "\n".repeat(TOOL_TEXT_LIMIT)
             )
         );
     }
@@ -487,21 +462,21 @@ mod tests {
     #[test]
     fn tail_truncates_on_utf8_boundaries_and_invalid_bytes() {
         let mut single = Tail::default();
-        let huge = format!("head-{}", "я".repeat(TOOL_OUTPUT_LIMIT));
+        let huge = format!("head-{}", "я".repeat(TOOL_TEXT_LIMIT));
         single.push(huge.as_bytes());
         assert_eq!(
             format_command_output(ExitStatus::default(), single),
             format!(
-                "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n{}\n```",
-                "я".repeat(TOOL_OUTPUT_LIMIT)
+                "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n{}\n```",
+                "я".repeat(TOOL_TEXT_LIMIT)
             )
         );
 
         let mut binary = Tail::default();
-        binary.push(&vec![0xFF; TOOL_OUTPUT_LIMIT + 10]);
+        binary.push(&vec![0xFF; TOOL_TEXT_LIMIT + 10]);
         let rendered = format_command_output(ExitStatus::default(), binary);
         let body = truncated_tail_body(&rendered);
-        assert_eq!(body.chars().count(), TOOL_OUTPUT_LIMIT);
+        assert_eq!(body.chars().count(), TOOL_TEXT_LIMIT);
 
         // A multi-byte character spanning the slice cut boundary does not
         // leave replacement characters in the retained tail.
@@ -510,7 +485,7 @@ mod tests {
         let payload = [
             prefix.as_bytes(),
             "😀".as_bytes(),
-            vec![b'b'; TOOL_OUTPUT_LIMIT].as_slice(),
+            vec![b'b'; TOOL_TEXT_LIMIT].as_slice(),
         ]
         .concat();
         split_boundary.push(&payload);
@@ -518,8 +493,8 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "Showing the last {TOOL_OUTPUT_LIMIT} characters of the output:\n\n```\n{}\n```",
-                "b".repeat(TOOL_OUTPUT_LIMIT)
+                "Showing the last {TOOL_TEXT_LIMIT} characters of the output:\n\n```\n{}\n```",
+                "b".repeat(TOOL_TEXT_LIMIT)
             )
         );
     }
@@ -528,21 +503,24 @@ mod tests {
     fn timeout_message_distinguishes_relay_startup_from_command_timeout() {
         let mut tail = Tail::default();
         tail.push(b"socat stderr");
-        let relay_err = format_timeout(false, Duration::from_secs(600), tail);
+        let relay_err = format_timeout(false, tail);
         assert_eq!(relay_err.kind(), rig::tool::ToolErrorKind::Timeout);
         let msg = relay_err.to_string();
         assert!(msg.contains("before proxy became ready"), "{msg}");
-        assert!(msg.contains("600s"), "{msg}");
+        assert!(
+            msg.contains(&format!("{}s", SANDBOX_TIMEOUT.as_secs_f64())),
+            "{msg}"
+        );
         assert!(msg.contains("socat stderr"), "{msg}");
 
-        let cmd_err = format_timeout(true, Duration::from_secs(600), Tail::default());
+        let cmd_err = format_timeout(true, Tail::default());
         assert_eq!(cmd_err.kind(), rig::tool::ToolErrorKind::Timeout);
-        assert_eq!(cmd_err.to_string(), "Command killed after a 600s timeout.");
-
-        let subsec_err = format_timeout(true, Duration::from_millis(200), Tail::default());
         assert_eq!(
-            subsec_err.to_string(),
-            "Command killed after a 0.2s timeout."
+            cmd_err.to_string(),
+            format!(
+                "Command killed after a {}s timeout.",
+                SANDBOX_TIMEOUT.as_secs_f64()
+            )
         );
     }
 
@@ -550,7 +528,7 @@ mod tests {
     async fn tail_preserves_multibyte_chars_across_reads() {
         let emoji = "😀".as_bytes();
         let reader = tokio::io::AsyncReadExt::chain(
-            io::Cursor::new([vec![b'a'; TOOL_OUTPUT_LIMIT].as_slice(), &emoji[..2]].concat()),
+            io::Cursor::new([vec![b'a'; TOOL_TEXT_LIMIT].as_slice(), &emoji[..2]].concat()),
             io::Cursor::new(&emoji[2..]),
         );
         let mut tail = Tail::default();

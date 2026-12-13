@@ -5,7 +5,7 @@ use std::{
 
 use rig::tool::{PortableTool, ToolExecutionError, ToolOutput};
 
-use super::{MAX_CONTENT_BYTES, Pagination, SANDBOX_WORKSPACE, carried_image_types, media_output};
+use super::{Content, MAX_CONTENT_BYTES, Pagination, SANDBOX_WORKSPACE, carried_image_types};
 use johnnie::home;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -52,7 +52,7 @@ impl PortableTool for ReadFile {
 
     fn description(&self) -> String {
         format!(
-            "Read the contents of a file. Returns text or images ({}). \
+            "Read the contents of a file. Returns text, images ({}), or rendered PDF pages. \
             `~` is the user's home, while `{SANDBOX_WORKSPACE}` and relative paths map to the session's persistent workspace.",
             carried_image_types()
         )
@@ -104,15 +104,8 @@ impl PortableTool for ReadFile {
             .await
             .map_err(ToolExecutionError::from_error)?;
 
-        // the sniff outranks any encoding guess — bytes with a media header
-        // stay media even when they also decode as UTF-8
-        if let Some(media) = media_output(&bytes) {
-            return Ok(media);
-        }
-        Ok(ToolOutput::text(match String::from_utf8(bytes) {
-            Ok(content) => args.pagination.paginate(&content),
-            Err(_) => "This undecodable binary file cannot be shown.".to_string(),
-        }))
+        let content = Content::parse(bytes).await;
+        Ok(args.pagination.paginate(&content).await)
     }
 }
 
@@ -121,7 +114,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use super::{ReadFile, ReadFileArgs};
-    use crate::test_utils::{MP4_STUB, PNG_1PX, TestDir};
+    use crate::test_utils::{MP4_STUB, PDF_2PAGES, PNG_1PX, TestDir};
     use crate::tools::{MAX_CONTENT_BYTES, Pagination, SANDBOX_WORKSPACE};
     use johnnie::home;
     use rig::{
@@ -211,6 +204,28 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn pdf_files_are_paged_by_pages() {
+        let (_dir, tool, path) = fixture("doc.pdf", PDF_2PAGES);
+
+        let page = tool
+            .call(ReadFileArgs {
+                path,
+                pagination: Pagination {
+                    start: None,
+                    limit: NonZeroUsize::new(1),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            page.as_content(),
+            [ToolResultContent::Text(note), ToolResultContent::Image(image)]
+                if note.text == "Showing pages 1-1 of 2. Pass `start=2` to continue:"
+                    && image.media_type == Some(ImageMediaType::PNG)
+        ));
     }
 
     #[tokio::test]
