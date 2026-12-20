@@ -2,6 +2,7 @@ use std::{collections::HashSet, env, fs, io, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use croner::Cron;
+use jiff::Zoned;
 use johnnie::{home, xdg_dir};
 use serde::Deserialize;
 
@@ -93,6 +94,7 @@ impl Config {
             "model.context_size must be positive"
         );
         ensure_unique_tools(&self.tools, "top-level")?;
+        let now = Zoned::now();
         let mut names = HashSet::new();
         for job in &self.jobs {
             // the name doubles as the session dir name, so it must carry no path syntax
@@ -112,6 +114,12 @@ impl Config {
                 job.name
             );
             ensure_unique_tools(&job.tools, &format!("job '{}'", job.name))?;
+            job.cron.find_next_occurrence(&now, true).with_context(|| {
+                format!(
+                    "job '{}' never fires with expression '{}'",
+                    job.name, job.cron
+                )
+            })?;
         }
         Ok(())
     }
@@ -311,5 +319,21 @@ allowed_hosts = ["crates.io", "127.0.0.1:9931"]
         raw["cron"] = "*/5 * * * *".into();
         let job: Job = raw.try_into().unwrap();
         assert_eq!(job.cron.to_string(), "*/5 * * * *");
+    }
+
+    #[test]
+    fn a_cron_that_never_fires_is_a_config_error() {
+        let mut raw = fixture();
+        raw["jobs"][0]["cron"] = "0 0 0 30 2 *".into();
+        let err = raw.try_into::<Config>().unwrap().validate().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("never fires"), "{message}");
+        assert!(message.contains("30"), "{message}");
+    }
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.validate().unwrap();
     }
 }

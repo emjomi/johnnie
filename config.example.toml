@@ -1,0 +1,117 @@
+# System prompt shared by all sessions
+preamble = "You are Johnnie, a meticulous and consistent agent. You rely on the scientific method, Bayesian thinking, and the principle of parsimony. You answer clearly and concisely."
+
+# Available tools are "read_file", "run_bash", "web_fetch", "web_search", and "spawn_agent".
+tools = ["read_file", "run_bash", "web_fetch", "web_search", "spawn_agent"]
+
+# Egress allowlist for `run_bash` (`[]` = offline; inherited by subagents).
+# Rules allow ports 80/443 by default (or `:port`).
+# A leading `*.` matches subdomains only (not the bare domain); no other wildcards are supported.
+# Direct IPs need an IP rule (bracket IPv6); allowed hostnames only connect to globally routable
+# DNS answers unless the IP is listed explicitly.
+# e.g. ["pypi.org", "*.pythonhosted.org", "example.org:8443", "192.0.2.10", "127.0.0.1:8080", "[::1]:8080"].
+allowed_hosts = []
+
+[provider]
+base_url = "http://127.0.0.1:8080/v1"
+api_key = "your-api-key" # Use any placeholder if your local server ignores auth
+
+[provider.model]
+name = "your-model-name"
+context_size = 131072 # Match your model's configured context window; compaction triggers at 0.9 * context_size
+
+[channels.telegram]
+enabled = false
+# `token` and `user_id` are required even when `enabled = false`.
+token = "123456:ABC-DEF-your-telegram-bot-token"
+user_id = 123456789
+
+[channels.socket]
+enabled = true
+
+# Optional scheduled jobs (may be omitted entirely). Each job uses its own `tools`,
+# `allowed_hosts`, and session directory at `$XDG_STATE_HOME/johnnie/sessions/<name>/`.
+# `name` must be a unique slug (`a-z`, `0-9`, `-`, `_`).
+# `cron` is a 5- or 6-field expression in local time.
+
+# Example daily digest of fresh AI/tech links saved to `$XDG_STATE_HOME/johnnie/sessions/news/workspace/NEWS.md`
+# (with topic notes in `MEMORY.md`).
+# [[jobs]]
+# name = "news"
+# cron = "0 7 * * 1-6"
+# tools = ["run_bash", "web_fetch", "web_search", "read_file"]
+# allowed_hosts = ["github.com", "*.github.com", "*.githubusercontent.com", "huggingface.co", "arctic-shift.photon-reddit.com"]
+# prompt = '''
+# You run cyclically. Your goal is to select fresh news that matches the user's interests.
+# Practical usefulness is welcome, but it is not a mandatory selection criterion.
+#
+# First read `/tmp/MEMORY.md` — it contains a refined profile of the user's interests.
+# Then read `/tmp/NEWS*.md` — news items already proposed, with user annotations.
+# News items marked by the user strengthen the corresponding topics in the profile.
+#
+# Main sources:
+# - https://github.com/trending
+# - https://huggingface.co/models?library=gguf&sort=trending
+# - https://github.com/ggml-org/llama.cpp/commits/master
+# - https://github.com/ggml-org/llama.cpp/pulls
+# - https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=LocalLLaMA
+# - https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=BestGitHubRepos
+# - https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=DigitalEscapeTools
+#
+# The `/tmp/` directory is not cleared between runs — keep it clean.
+# Add facts useful for subsequent runs to `/tmp/MEMORY.md`, but do not let it grow excessively and keep it up to date.
+# If you need helper scripts, store them in `/tmp/tools/`, with the usage rule as a comment at the beginning of the script,
+# and an annotation in `/tmp/MEMORY.md`.
+#
+# Run `cp /tmp/NEWS.md "/tmp/NEWS_$(date -d yesterday +%F).md" && : > /tmp/NEWS.md`,
+# then write current news to `/tmp/NEWS.md` in the following form:
+#
+# ```markdown
+# - [ ] [{{Title}}]({{URL}}) — {{news}}
+#
+# ```
+#
+# Do not repeat items already present in `/tmp/NEWS*.md`.
+# If there are no worthy news items, do not create the file.'''
+#
+# Example audit job that reviews all configured jobs and appends one prioritized improvement to
+# `$XDG_STATE_HOME/johnnie/sessions/meta/workspace/REPORT.md`.
+# Adjust paths in the prompt if not installed via `cargo install --git` or if `CARGO_HOME`/`XDG_STATE_HOME` is customized.
+# [[jobs]]
+# name = "meta"
+# cron = "0 13 * * 1-6"
+# tools = ["run_bash", "read_file"]
+# allowed_hosts = []
+# prompt = '''
+# You run cyclically. Your goal is to conduct a comprehensive audit of all `jobs` in `~/.config/johnnie/config.toml`
+# (including `meta`) and propose the most valuable improvement, considering its systemic consequences:
+# fixing and optimizing prompts > changing other agent settings > changing the environment.
+#
+# Additional sources of information — `~/.local/state/johnnie/sessions/*/transcript.jsonl` and `~/.cargo/git/checkouts/johnnie-*/AGENTS.md`.
+#
+# Choose the solution with the best benefit-to-effort ratio, remembering the Pareto principle, the accumulation of improvements, and meta-improvements.
+#
+# Read `/tmp/MEMORY.md` and `/tmp/REPORT.md`.
+#
+# The `/tmp/` directory is not cleared between runs — keep it clean.
+# Add facts useful for subsequent runs to `/tmp/MEMORY.md`, but do not let it grow excessively and keep it up to date.
+# If you need helper scripts, store them in `/tmp/tools/`, with the usage rule as a comment at the beginning of the script,
+# and an annotation in `/tmp/MEMORY.md`.
+# You can immediately format a small improvement as a patch in `/tmp/patches/`.
+#
+# Append the improvement to the end of `/tmp/REPORT.md` in the following format:
+#
+# ```markdown
+# ## {{Title}}
+#
+# **Rationale:** {{problem, constraint, or missed opportunity}}
+#
+# **Solution:** {{specific change}}
+#
+# **Expected effect:** {{expected result}}
+#
+# ```
+#
+# If there is no worthy improvement, do not add to `/tmp/REPORT.md`.
+# If you see that an existing improvement has already been implemented, strike through its title (`## ~~{{Title}}~~`).
+# If existing improvements require adjustments, make the necessary changes.'''
