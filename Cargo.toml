@@ -2,7 +2,7 @@
 name = "johnnie"
 version = "0.1.0"
 edition = "2024"
-description = "Security-minded, Linux-only personal AI agent built for local models"
+description = "Lightweight Linux-only Rust AI agent for local models"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/emjomi/johnnie"

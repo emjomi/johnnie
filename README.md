@@ -7,7 +7,7 @@ Why Johnnie over heavier agent harnesses:
 - Built for local models: minimal 5-tool schema, strict pagination/byte caps for text, PDFs, and images
 - KV-cache-friendly compaction: summarizes at `0.9 * context_size` by continuing the exact `preamble`, `tools` order, and transcript so local prefill stays cheap, without orphaning tool results
 - Single Rust daemon: Telegram, Unix socket CLI, and a sequential cron scheduler (replays missed runs without overlap) — no Python/Node runtime, Docker, or external database
-- OS-level sandboxing per command via `bwrap`: read-only host, cleared env, writable `workspace/` at `/tmp`, and offline by default (`allowed_hosts = []`); when hosts are configured, a fail-closed per-run egress proxy enforces `allowed_hosts` pre-DNS and blocks non-global IP ranges unless explicitly listed
+- Read-only host sandboxing via `bwrap`: `run_bash` sees the host read-only (hiding `/run` and any runtime dir outside it; `/tmp` is bound to writable `workspace/`), with cleared env and a per-run `allowed_hosts` egress proxy (offline when `[]`)
 - Least-privilege delegation and strict config: `spawn_agent` caps depth, narrows tools to the caller's subset, and inherits `allowed_hosts`; `config.toml` rejects unknown fields
 - Append-only `transcript.jsonl` stored outside `workspace/` (unmodifiable from `run_bash`), with per-call token usage and compaction cost
 
@@ -64,6 +64,8 @@ Available tools:
 - `web_search` — searches the web via DuckDuckGo
 - `run_bash` — runs bash commands in a read-only `bwrap` sandbox with writable `workspace/` at `/tmp` and a per-run `allowed_hosts` egress proxy
 - `spawn_agent` — delegates tasks to subagents with bounded depth and a subset of caller tools
+
+> Note: `allowed_hosts` applies only to `run_bash`, not `web_fetch` or `web_search`. Combined with `read_file` or `run_bash`, a prompt injection can exfiltrate user-readable host data via `web_fetch` URLs or `web_search` queries.
 
 ### Paths
 
